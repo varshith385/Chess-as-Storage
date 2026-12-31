@@ -284,3 +284,78 @@ def test_ui_contains_image_preview_above_download_and_chesscom_button() -> None:
     assert 'id="save-chesscom"' in html
     assert 'id="encode-games-list"' in html
 
+
+def test_compression_used_only_when_smaller() -> None:
+    repetitive = "chess " * 200
+    enc_comp = client.post("/api/encode", data={"mode": "text", "text": repetitive})
+    assert enc_comp.status_code == 200
+    j_comp = enc_comp.json()
+    assert j_comp["compressed"] is True
+    assert j_comp["stored_size"] < j_comp["stats"]["original_size"]
+
+    dec_comp = client.post("/api/decode", data={"pgn_text": j_comp["pgn"]})
+    assert dec_comp.status_code == 200
+    assert dec_comp.json()["compressed"] is True
+    assert dec_comp.json()["text_preview"] == repetitive
+
+    # Random binary is incompressible, so compression must be skipped.
+    random_bytes = os.urandom(256)
+    enc_raw = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("rand.bin", random_bytes, "application/octet-stream")},
+    )
+    assert enc_raw.status_code == 200
+    j_raw = enc_raw.json()
+    assert j_raw["compressed"] is False
+    assert j_raw["stored_size"] == len(random_bytes)
+
+    dec_raw = client.post("/api/decode", data={"pgn_text": j_raw["pgn"]})
+    assert dec_raw.status_code == 200
+    assert dec_raw.json()["compressed"] is False
+    assert base64.b64decode(dec_raw.json()["data_base64"]) == random_bytes
+
+
+def test_legacy_chs1_envelope_still_decodes() -> None:
+    import json
+
+    meta = json.dumps(
+        {
+            "kind": "text",
+            "filename": "old.txt",
+            "content_type": "text/plain; charset=utf-8",
+        }
+    ).encode("utf-8")
+    payload = b"legacy v1 message!"
+    legacy_bytes = b"CHS1" + len(meta).to_bytes(4, "big") + meta + payload
+    pgn = encode_bytes(legacy_bytes)
+
+    dec = client.post("/api/decode", data={"pgn_text": pgn})
+    assert dec.status_code == 200
+    j = dec.json()
+    assert j["has_envelope"] is True
+    assert j["envelope_version"] == 1
+    assert j["compressed"] is False
+    assert j["filename"] == "old.txt"
+    assert j["text_preview"] == "legacy v1 message!"
+
+
+def test_corrupted_compressed_payload_raises_error() -> None:
+    import json
+
+    meta = json.dumps(
+        {
+            "kind": "file",
+            "filename": "bad.bin",
+            "content_type": "application/octet-stream",
+            "compressed": True,
+        }
+    ).encode("utf-8")
+    bad_bytes = b"CHS2" + len(meta).to_bytes(4, "big") + meta + b"not-valid-zlib"
+    pgn = encode_bytes(bad_bytes)
+
+    dec = client.post("/api/decode", data={"pgn_text": pgn})
+    assert dec.status_code == 400
+    assert "corrupted" in dec.json()["detail"].lower()
+
+

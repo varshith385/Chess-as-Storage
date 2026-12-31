@@ -22,7 +22,7 @@ from chess_storage.envelope import (
     is_previewable_utf8,
     sanitize_filename,
     unwrap_payload,
-    wrap_payload,
+    wrap_payload_with_info,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,7 +178,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
     finally:
         await form.close()
 
-    wrapped = wrap_payload(
+    wrapped = wrap_payload_with_info(
         kind=mode,
         filename=filename,
         content_type=content_type,
@@ -186,7 +186,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
     )
 
     # Encoding is CPU-bound pure Python; run off the event loop so other requests stay responsive.
-    pgn = await run_in_threadpool(encode_bytes, wrapped)
+    pgn = await run_in_threadpool(encode_bytes, wrapped.bytes_data)
     games = await run_in_threadpool(_split_pgn_games, pgn)
     stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
 
@@ -197,6 +197,8 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         "filename": filename,
         "content_type": content_type,
         "kind": mode,
+        "compressed": wrapped.compressed,
+        "stored_size": wrapped.stored_size,
         "stats": stats.to_dict(),
     }
 
@@ -271,6 +273,9 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         "filename": envelope.filename,
         "content_type": envelope.content_type,
         "has_envelope": envelope.has_envelope,
+        "compressed": envelope.compressed,
+        "stored_size": envelope.stored_size,
+        "envelope_version": envelope.envelope_version,
         "is_image": is_image,
         "image_media_type": image_media_type,
         "is_text": is_text,
