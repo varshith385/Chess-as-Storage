@@ -11,6 +11,7 @@ import time
 import uuid
 
 from chess_storage import ChessStorageError
+from chess_storage.codec import encode_bytes_single_game_with_stats, read_game_silent, decode_single_game_obj
 from chess_storage.envelope import (
     DecryptionError,
     PasswordRequiredError,
@@ -19,7 +20,9 @@ from chess_storage.envelope import (
     wrap_payload_with_info,
 )
 from chess_storage.packets import (
+    DEFAULT_TARGET_CHUNK_BYTES,
     JobCancelledError,
+    _worker_count,
     decode_packet_file,
     encode_to_packet_file,
 )
@@ -28,6 +31,56 @@ MAX_JOBS_KEPT = 8
 JOB_TTL_SECONDS = 30 * 60
 MAX_CONCURRENT_JOBS = 2
 MAX_TEXT_PREVIEW_BYTES = 64 * 1024
+
+_speed_lock = threading.Lock()
+_cached_speed: dict[str, float | int] | None = None
+
+
+def get_speed_estimate() -> dict[str, float | int]:
+    """Quick one-time micro-benchmark (~0.15s) to estimate encode/decode throughput."""
+    global _cached_speed
+    with _speed_lock:
+        if _cached_speed is not None:
+            return _cached_speed
+
+        import io
+        import os
+
+        sample_packets = [
+            b"CHP3\x00\x01\x02\x03\x04\x00\x01\x00\x04" + os.urandom(DEFAULT_TARGET_CHUNK_BYTES)
+            for _ in range(4)
+        ]
+
+        encoded_pgns: list[str] = []
+        t0 = time.perf_counter()
+        for pkt in sample_packets:
+            res = encode_bytes_single_game_with_stats(pkt)
+            if res is not None:
+                encoded_pgns.append(res[0])
+        enc_dt = max(0.01, time.perf_counter() - t0)
+
+        t1 = time.perf_counter()
+        for pgn in encoded_pgns:
+            g = read_game_silent(io.StringIO(pgn))
+            if g is not None:
+                decode_single_game_obj(g)
+        dec_dt = max(0.01, time.perf_counter() - t1)
+
+        count = max(1, len(encoded_pgns))
+        # Account for practical multi-process efficiency (~75% of linear scaling).
+        workers = max(1.0, _worker_count() * 0.75)
+        enc_single = count / enc_dt
+        dec_single = count / dec_dt
+
+        _cached_speed = {
+            "bytes_per_game": DEFAULT_TARGET_CHUNK_BYTES,
+            "encode_games_per_sec": round(enc_single, 1),
+            "decode_games_per_sec": round(dec_single, 1),
+            "encode_games_per_sec_parallel": round(enc_single * workers, 1),
+            "decode_games_per_sec_parallel": round(dec_single * workers, 1),
+            "parallel_threshold_games": 24,
+        }
+        return _cached_speed
 
 
 def detect_previewable_image_type(data: bytes) -> str | None:
@@ -61,10 +114,32 @@ class JobState:
     download_media_type: str = "application/octet-stream"
     image_media_type: str | None = None
     created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    work_started_at: float | None = None
     finished_at: float | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def to_dict(self) -> dict[str, object]:
+        elapsed_seconds: float | None = None
+        eta_seconds: int | None = None
+        if self.status == "running" and self.started_at is not None:
+            now = time.monotonic()
+            elapsed_seconds = round(max(0.0, now - self.started_at), 1)
+            if (
+                self.work_started_at is not None
+                and self.total_games > 0
+                and self.completed_games > 0
+                and self.completed_games < self.total_games
+            ):
+                work_elapsed = now - self.work_started_at
+                # Wait briefly before showing ETA so startup jitter doesn't distort it.
+                min_samples = min(self.total_games, max(2, int(self.total_games * 0.02)))
+                if self.completed_games >= min_samples and work_elapsed > 0.1:
+                    rate = self.completed_games / work_elapsed
+                    eta_seconds = max(0, round((self.total_games - self.completed_games) / rate))
+        elif self.status == "done" and self.started_at is not None:
+            eta_seconds = 0
+
         return {
             "job_id": self.job_id,
             "kind": self.job_kind,
@@ -72,6 +147,8 @@ class JobState:
             "progress": round(min(1.0, max(0.0, self.progress)), 4),
             "completed_games": self.completed_games,
             "total_games": self.total_games,
+            "elapsed_seconds": elapsed_seconds,
+            "eta_seconds": eta_seconds,
             "message": self.message,
             "error": self.error,
             "error_code": self.error_code,
@@ -158,6 +235,7 @@ class JobManager:
                     if job.cancel_event.is_set():
                         raise JobCancelledError("Job cancelled.")
                     job.status = "running"
+                    job.started_at = time.monotonic()
                     job.message = "Preparing data (compressing / encrypting)…"
 
                 raw = input_path.read_bytes()
@@ -178,6 +256,8 @@ class JobManager:
                     with self._lock:
                         if job.cancel_event.is_set():
                             return
+                        if job.work_started_at is None:
+                            job.work_started_at = time.monotonic()
                         job.completed_games = done
                         job.total_games = total
                         job.progress = done / total if total > 0 else 0.0
@@ -280,12 +360,15 @@ class JobManager:
                     if job.cancel_event.is_set():
                         raise JobCancelledError("Job cancelled.")
                     job.status = "running"
+                    job.started_at = time.monotonic()
                     job.message = "Checking PGN and decoding games…"
 
                 def on_progress(done: int, total: int) -> None:
                     with self._lock:
                         if job.cancel_event.is_set():
                             return
+                        if job.work_started_at is None:
+                            job.work_started_at = time.monotonic()
                         job.completed_games = done
                         job.total_games = total
                         job.progress = min(0.95, (done / total) * 0.95) if total > 0 else 0.0
@@ -293,6 +376,7 @@ class JobManager:
 
                 res = decode_packet_file(
                     pgn_path,
+                    password=password,
                     progress_cb=on_progress,
                     cancel_event=job.cancel_event,
                 )

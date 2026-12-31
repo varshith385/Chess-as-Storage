@@ -172,22 +172,100 @@ textarea {
 }
 
 textarea:focus,
-input[type="password"]:focus {
+input[type="password"]:focus,
+input[type="text"]:focus {
   outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(44, 110, 73, 0.14);
 }
 
-input[type="password"] {
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-input-wrap input[type="password"],
+.password-input-wrap input[type="text"] {
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 0.65rem 0.9rem;
+  padding: 0.65rem 2.75rem 0.65rem 0.9rem;
   font: inherit;
   font-size: 0.92rem;
   color: var(--ink);
   background: #fff;
   transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.eye-toggle {
+  position: absolute;
+  right: 0.45rem;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.eye-toggle:hover {
+  color: var(--ink);
+  background: var(--surface-muted);
+}
+
+.eye-toggle svg {
+  width: 18px;
+  height: 18px;
+}
+
+.strength-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.15rem;
+}
+
+.strength-bar {
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 999px;
+}
+
+.strength-bar.level-weak {
+  accent-color: #c0392b;
+}
+
+.strength-bar.level-fair {
+  accent-color: #d97706;
+}
+
+.strength-bar.level-good {
+  accent-color: #2563eb;
+}
+
+.strength-bar.level-strong {
+  accent-color: #2c6e49;
+}
+
+.strength-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  min-width: 72px;
+  text-align: right;
+  color: var(--ink-muted);
+}
+
+.estimate-line {
+  margin: 0.85rem 0 0;
+  font-size: 0.85rem;
+  color: var(--ink-muted);
+  font-family: var(--mono);
 }
 
 .password-group {

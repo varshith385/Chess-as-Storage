@@ -20,12 +20,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.jobs import (
     MAX_TEXT_PREVIEW_BYTES,
     detect_previewable_image_type,
+    get_speed_estimate,
     job_manager,
 )
 from chess_storage import ChessStorageError
 from chess_storage.codec import read_game_silent
 from chess_storage.envelope import (
     MAX_PASSWORD_BYTES,
+    MIN_PASSWORD_LENGTH,
     DecryptionError,
     PasswordRequiredError,
     inspect_pgn,
@@ -240,11 +242,36 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+def _validate_encode_password(
+    password: str | None, password_confirm: str | None
+) -> None:
+    if not password:
+        return
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
+        )
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters long.",
+        )
+    if password_confirm is not None and password != password_confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Passwords do not match.",
+        )
+
+
 @app.get("/api/config")
-async def get_config() -> dict[str, int]:
+async def get_config() -> dict[str, object]:
+    speed = await run_in_threadpool(get_speed_estimate)
     return {
         "max_upload_bytes": MAX_UPLOAD_BYTES,
         "max_pgn_bytes": MAX_PGN_BYTES,
+        "min_password_length": MIN_PASSWORD_LENGTH,
+        "speed": speed,
     }
 
 
@@ -272,11 +299,11 @@ async def start_encode_job(request: Request) -> dict[str, object]:
         if isinstance(password_field, StarletteUploadFile):
             raise HTTPException(status_code=400, detail="Password must be plain text.")
         password = password_field if password_field else None
-        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
-            )
+        confirm_field = form.get("password_confirm")
+        if isinstance(confirm_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Confirm password must be plain text.")
+        password_confirm = confirm_field if "password_confirm" in form else None
+        _validate_encode_password(password, password_confirm)
 
         if mode == "text":
             text_field = form.get("text")
@@ -478,11 +505,11 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         if isinstance(password_field, StarletteUploadFile):
             raise HTTPException(status_code=400, detail="Password must be plain text.")
         password = password_field if password_field else None
-        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
-            )
+        confirm_field = form.get("password_confirm")
+        if isinstance(confirm_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Confirm password must be plain text.")
+        password_confirm = confirm_field if "password_confirm" in form else None
+        _validate_encode_password(password, password_confirm)
 
         if mode == "text":
             text_field = form.get("text")
@@ -629,7 +656,9 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         )
 
     async with _CPU_SEMAPHORE:
-        decoded_raw, packet_info = await run_in_threadpool(decode_packet_pgn, source_pgn)
+        decoded_raw, packet_info = await run_in_threadpool(
+            decode_packet_pgn, source_pgn, password=password
+        )
         envelope = await run_in_threadpool(unwrap_payload, decoded_raw, password=password)
         stats = await run_in_threadpool(
             inspect_pgn, source_pgn, original_size=len(envelope.data)

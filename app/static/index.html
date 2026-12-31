@@ -72,15 +72,51 @@
           </div>
 
           <div class="field-group password-group">
-            <label for="encode-password">Password <span class="label-optional">(optional)</span></label>
-            <input
-              id="encode-password"
-              type="password"
-              autocomplete="new-password"
-              placeholder="Leave blank to skip encryption"
-            />
+            <label for="encode-password">Password <span class="label-optional">(optional · min 8 characters)</span></label>
+            <div class="password-input-wrap">
+              <input
+                id="encode-password"
+                type="password"
+                autocomplete="new-password"
+                placeholder="Leave blank to skip encryption"
+              />
+              <button
+                class="eye-toggle"
+                type="button"
+                data-toggle-password="encode-password"
+                aria-label="Show password"
+                aria-pressed="false"
+                title="Show password"
+              ></button>
+            </div>
+            <div id="password-strength-wrap" class="strength-wrap hidden">
+              <progress id="password-strength-bar" class="strength-bar" max="4" value="0"></progress>
+              <span id="password-strength-label" class="strength-label">Too short</span>
+            </div>
             <div class="hint">Uses AES-256-GCM with PBKDF2-SHA256 (600,000 iterations) to encrypt both content and filename.</div>
           </div>
+
+          <div id="encode-confirm-group" class="field-group password-group hidden">
+            <label for="encode-password-confirm">Confirm password</label>
+            <div class="password-input-wrap">
+              <input
+                id="encode-password-confirm"
+                type="password"
+                autocomplete="new-password"
+                placeholder="Re-enter password"
+              />
+              <button
+                class="eye-toggle"
+                type="button"
+                data-toggle-password="encode-password-confirm"
+                aria-label="Show confirm password"
+                aria-pressed="false"
+                title="Show confirm password"
+              ></button>
+            </div>
+          </div>
+
+          <p id="encode-estimate" class="estimate-line hidden" role="status"></p>
 
           <div class="actions">
             <button id="encode-submit" class="btn btn-primary" type="submit">Encode to PGN</button>
@@ -209,13 +245,25 @@
 
           <div class="field-group password-group">
             <label for="decode-password">Password <span class="label-optional">(if encrypted)</span></label>
-            <input
-              id="decode-password"
-              type="password"
-              autocomplete="current-password"
-              placeholder="Enter password only for encrypted PGNs"
-            />
+            <div class="password-input-wrap">
+              <input
+                id="decode-password"
+                type="password"
+                autocomplete="current-password"
+                placeholder="Enter password only for encrypted PGNs"
+              />
+              <button
+                class="eye-toggle"
+                type="button"
+                data-toggle-password="decode-password"
+                aria-label="Show password"
+                aria-pressed="false"
+                title="Show password"
+              ></button>
+            </div>
           </div>
+
+          <p id="decode-estimate" class="estimate-line hidden" role="status"></p>
 
           <div class="actions">
             <button id="decode-submit" class="btn btn-primary" type="submit">Decode PGN</button>

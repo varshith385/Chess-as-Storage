@@ -377,7 +377,7 @@ def test_encryption_round_trip_hides_metadata_and_checks_password() -> None:
     assert j_enc["compressed"] is True
 
     # Decoded raw bytes must NOT reveal the filename or plaintext before decryption.
-    raw_decoded, _ = decode_packet_pgn(j_enc["pgn"])
+    raw_decoded, _ = decode_packet_pgn(j_enc["pgn"], password=password)
     assert secret_name.encode("utf-8") not in raw_decoded
     assert b"very secret" not in raw_decoded
 
@@ -412,9 +412,9 @@ def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
 
     enc = client.post(
         "/api/encode",
-        data={"mode": "text", "text": "tamper test", "password": "pw123"},
+        data={"mode": "text", "text": "tamper test", "password": "strongpassword1"},
     )
-    raw_bytes, _ = decode_packet_pgn(enc.json()["pgn"])
+    raw_bytes, _ = decode_packet_pgn(enc.json()["pgn"], password="strongpassword1")
     raw = bytearray(raw_bytes)
     # Flip the last byte of the AES-GCM ciphertext/tag.
     raw[-1] ^= 0x01
@@ -422,7 +422,7 @@ def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
 
     res = client.post(
         "/api/decode",
-        data={"pgn_text": tampered_pgn, "password": "pw123"},
+        data={"pgn_text": tampered_pgn, "password": "strongpassword1"},
     )
     assert res.status_code == 400
     assert res.json()["error_code"] == "wrong_password"
@@ -857,6 +857,144 @@ def test_background_job_cancel_endpoint() -> None:
     assert cancel_res.status_code == 200
     final = _wait_for_job(job_id, timeout_s=30.0)
     assert final["status"] in ("cancelled", "done")
+
+
+def test_encode_password_rules_never_applied_to_decode() -> None:
+    from chess_storage.envelope import wrap_payload_with_info
+    from chess_storage.packets import encode_to_packet_pgn
+
+    # Encoding rejects < 8 chars and mismatched confirmation.
+    short_res = client.post(
+        "/api/encode", data={"mode": "text", "text": "secret", "password": "short"}
+    )
+    assert short_res.status_code == 400
+    assert "8 characters" in short_res.json()["detail"].lower()
+
+    mismatch_res = client.post(
+        "/api/encode",
+        data={
+            "mode": "text",
+            "text": "secret",
+            "password": "longpassword1",
+            "password_confirm": "longpassword2",
+        },
+    )
+    assert mismatch_res.status_code == 400
+    assert "match" in mismatch_res.json()["detail"].lower()
+
+    # An older encrypted PGN using a 5-char password must STILL decode!
+    wrapped = wrap_payload_with_info(
+        kind="text",
+        filename="old.txt",
+        content_type="text/plain; charset=utf-8",
+        data=b"legacy short pw ok",
+        password="short",
+    )
+    pgn, _, _ = encode_to_packet_pgn(wrapped.bytes_data)
+    dec = client.post("/api/decode", data={"pgn_text": pgn, "password": "short"})
+    assert dec.status_code == 200
+    assert dec.json()["text_preview"] == "legacy short pw ok"
+
+
+def test_chs3_early_password_check_stops_at_game_one() -> None:
+    payload = os.urandom(5000)  # ~40 games
+    enc = client.post(
+        "/api/encode",
+        data={
+            "mode": "file",
+            "password": "correct-password-99",
+            "password_confirm": "correct-password-99",
+        },
+        files={"file": ("locked.bin", payload, "application/octet-stream")},
+    )
+    assert enc.status_code == 200
+    pgn = enc.json()["pgn"]
+    assert len(enc.json()["games"]) > 20
+
+    # Wrong password must stop immediately at Game 1 and never expose downloads.
+    start_bad = client.post(
+        "/api/jobs/decode",
+        data={"pgn_text": pgn, "password": "wrong-password-99"},
+    )
+    assert start_bad.status_code == 202
+    bad_job = _wait_for_job(start_bad.json()["job_id"], timeout_s=30.0)
+    assert bad_job["status"] == "error"
+    assert bad_job["error_code"] == "wrong_password"
+    assert bad_job["completed_games"] <= 1
+    assert bad_job["result"] is None
+    assert client.get(f"/api/jobs/{bad_job['job_id']}/download").status_code == 404
+
+    # Missing password also fails immediately without exposing any download.
+    no_pw = client.post("/api/decode", data={"pgn_text": pgn})
+    assert no_pw.status_code == 400
+    assert no_pw.json()["error_code"] == "password_required"
+
+    # Right password succeeds and returns exact bytes.
+    ok = client.post(
+        "/api/decode", data={"pgn_text": pgn, "password": "correct-password-99"}
+    )
+    assert ok.status_code == 200
+    assert ok.json()["envelope_version"] == 3
+    assert base64.b64decode(ok.json()["data_base64"]) == payload
+
+
+def test_legacy_chs2_encrypted_envelope_still_decodes() -> None:
+    import json
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from chess_storage.envelope import _derive_key
+
+    inner_meta = json.dumps(
+        {
+            "kind": "text",
+            "filename": "legacy-enc.txt",
+            "content_type": "text/plain; charset=utf-8",
+            "compressed": False,
+        }
+    ).encode("utf-8")
+    inner_env = b"CHS2" + len(inner_meta).to_bytes(4, "big") + inner_meta + b"old secret!"
+
+    salt = os.urandom(16)
+    nonce = os.urandom(12)
+    key = _derive_key("oldpass", salt, 100_000, length=32)
+    outer_meta = json.dumps(
+        {
+            "encrypted": True,
+            "kdf": "pbkdf2-sha256",
+            "kdf_iters": 100_000,
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ciphertext = AESGCM(key).encrypt(nonce, inner_env, outer_meta)
+    outer_env = b"CHS2" + len(outer_meta).to_bytes(4, "big") + outer_meta + ciphertext
+    pgn = encode_bytes(outer_env)
+
+    ok = client.post("/api/decode", data={"pgn_text": pgn, "password": "oldpass"})
+    assert ok.status_code == 200
+    assert ok.json()["envelope_version"] == 2
+    assert ok.json()["text_preview"] == "old secret!"
+
+    bad = client.post("/api/decode", data={"pgn_text": pgn, "password": "nope"})
+    assert bad.status_code == 400
+    assert bad.json()["error_code"] == "wrong_password"
+
+
+def test_config_speed_estimate_and_password_ui_elements() -> None:
+    cfg = client.get("/api/config").json()
+    assert cfg["min_password_length"] == 8
+    speed = cfg["speed"]
+    assert speed["bytes_per_game"] > 0
+    assert speed["encode_games_per_sec"] > 0
+    assert speed["decode_games_per_sec"] > 0
+
+    html = client.get("/").text
+    assert html.count("data-toggle-password=") == 3
+    assert 'id="encode-password-confirm"' in html
+    assert 'id="password-strength-bar"' in html
+    assert 'id="encode-estimate"' in html
+    assert 'id="decode-estimate"' in html
+
 
 
 

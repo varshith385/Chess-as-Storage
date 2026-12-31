@@ -20,9 +20,13 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .codec import ChessStorageError, CorruptedPGNError, read_game_silent
 
-# CHS1 is kept read-only for backward compatibility; CHS2 adds compression, encryption & checksum.
+# CHS1: legacy metadata envelope (read-only).
+# CHS2: adds compression, checksum, and JSON-header encryption (read-only for encryption).
+# CHS3: compact 53-byte binary outer encrypted header with a keyed 16-byte pw_check
+#       so it ALWAYS fits inside Game 1 and rejects wrong passwords immediately.
 LEGACY_ENVELOPE_MAGIC = b"CHS1"
 ENVELOPE_MAGIC = b"CHS2"
+ENCRYPTED_V3_MAGIC = b"CHS3"
 _META_LENGTH_BYTES = 4
 _HEADER_BYTES = len(ENVELOPE_MAGIC) + _META_LENGTH_BYTES
 
@@ -31,12 +35,18 @@ MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 
 # OWASP-recommended iteration count for PBKDF2-HMAC-SHA256.
 _KDF_NAME = "pbkdf2-sha256"
+_KDF_ID_PBKDF2_SHA256 = 1
 _KDF_ITERATIONS = 600_000
 _MIN_KDF_ITERATIONS = 10_000
 _MAX_KDF_ITERATIONS = 1_000_000
+MIN_PASSWORD_LENGTH = 8
 MAX_PASSWORD_BYTES = 1024
 _SALT_BYTES = 16
 _NONCE_BYTES = 12
+_PW_CHECK_BYTES = 16
+_PW_CHECK_LABEL = b"chess-storage-pw-check-v1"
+# magic(4) + kdf_id(1) + iters(4) + salt(16) + nonce(12) + pw_check(16) = 53 bytes
+ENCRYPTED_V3_HEADER_BYTES = 4 + 1 + 4 + _SALT_BYTES + _NONCE_BYTES + _PW_CHECK_BYTES
 
 _MAX_CONTENT_TYPE_LEN = 128
 _CONTENT_TYPE_RE = re.compile(
@@ -134,15 +144,20 @@ def _validate_password_length(password: str) -> bytes:
     return pw_bytes
 
 
-def _derive_key(password: str, salt: bytes, iterations: int) -> bytes:
+def _derive_key(password: str, salt: bytes, iterations: int, length: int = 32) -> bytes:
     pw_bytes = _validate_password_length(password)
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
-        length=32,
+        length=length,
         salt=salt,
         iterations=iterations,
     )
     return kdf.derive(pw_bytes)
+
+
+def _compute_pw_check(check_key: bytes) -> bytes:
+    # Separate key from AES-GCM encryption key for clean domain separation.
+    return hmac.new(check_key, _PW_CHECK_LABEL, hashlib.sha256).digest()[:_PW_CHECK_BYTES]
 
 
 def _decompress_safely(body: bytes) -> bytes:
@@ -178,6 +193,55 @@ def _build_envelope_bytes(meta: dict[str, object], body: bytes) -> tuple[bytes, 
     return envelope, meta_bytes
 
 
+def _parse_v3_header(
+    data: bytes,
+) -> tuple[int, int, bytes, bytes, bytes, bytes] | None:
+    if not data.startswith(ENCRYPTED_V3_MAGIC) or len(data) < ENCRYPTED_V3_HEADER_BYTES:
+        return None
+    offset = len(ENCRYPTED_V3_MAGIC)
+    kdf_id = data[offset]
+    offset += 1
+    iterations = int.from_bytes(data[offset : offset + 4], "big")
+    offset += 4
+    salt = data[offset : offset + _SALT_BYTES]
+    offset += _SALT_BYTES
+    nonce = data[offset : offset + _NONCE_BYTES]
+    offset += _NONCE_BYTES
+    pw_check = data[offset : offset + _PW_CHECK_BYTES]
+    header_bytes = data[:ENCRYPTED_V3_HEADER_BYTES]
+    return kdf_id, iterations, salt, nonce, pw_check, header_bytes
+
+
+def verify_early_password_check(chunk: bytes, password: str | None) -> bool:
+    """Check password against a CHS3 header inside Game 1 before decoding all games.
+
+    Returns True if chunk contains a verified CHS3 header, False if it is not CHS3.
+    Raises PasswordRequiredError or DecryptionError on missing/wrong password.
+    """
+    parsed = _parse_v3_header(chunk)
+    if parsed is None:
+        return False
+
+    kdf_id, iterations, salt, _nonce, expected_check, _header = parsed
+    if not password:
+        raise PasswordRequiredError(
+            "This PGN is password-protected. Enter the password to decode it."
+        )
+    if kdf_id != _KDF_ID_PBKDF2_SHA256:
+        raise CorruptedPGNError(f"Unsupported encryption KDF ID: {kdf_id}.")
+    if not (_MIN_KDF_ITERATIONS <= iterations <= _MAX_KDF_ITERATIONS):
+        raise CorruptedPGNError("Invalid key derivation iteration count in PGN metadata.")
+
+    derived = _derive_key(password, salt, iterations, length=64)
+    check_key = derived[32:]
+    actual_check = _compute_pw_check(check_key)
+    if not hmac.compare_digest(actual_check, expected_check):
+        raise DecryptionError(
+            "Wrong password or the encrypted data was modified."
+        )
+    return True
+
+
 def wrap_payload_with_info(
     *,
     kind: str,
@@ -186,7 +250,7 @@ def wrap_payload_with_info(
     data: bytes,
     password: str | None = None,
 ) -> WrappedEnvelope:
-    """Pack metadata, optionally compress (if smaller), and optionally encrypt."""
+    """Pack metadata, optionally compress (if smaller), and optionally encrypt (CHS3)."""
     if kind not in ("text", "file"):
         raise ValueError(f"Unsupported payload kind: {kind!r}.")
 
@@ -229,32 +293,25 @@ def wrap_payload_with_info(
             stored_size=len(body),
         )
 
-    # Encrypt the entire inner CHS2 envelope so filename/type are also hidden.
+    # Derive 64 bytes: first 32 for AES-256-GCM, last 32 for the Game 1 password verifier.
     salt = os.urandom(_SALT_BYTES)
     nonce = os.urandom(_NONCE_BYTES)
-    key = _derive_key(password, salt, _KDF_ITERATIONS)
+    derived = _derive_key(password, salt, _KDF_ITERATIONS, length=64)
+    enc_key, check_key = derived[:32], derived[32:]
+    pw_check = _compute_pw_check(check_key)
 
-    outer_meta = {
-        "encrypted": True,
-        "kdf": _KDF_NAME,
-        "kdf_iters": _KDF_ITERATIONS,
-        "salt": base64.b64encode(salt).decode("ascii"),
-        "nonce": base64.b64encode(nonce).decode("ascii"),
-    }
-    outer_meta_bytes = json.dumps(
-        outer_meta, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
-
-    # Authenticate outer_meta_bytes as AAD so tampering with salt/nonce/iters fails decryption.
-    ciphertext = AESGCM(key).encrypt(nonce, inner_envelope, outer_meta_bytes)
-    outer_envelope = (
-        ENVELOPE_MAGIC
-        + len(outer_meta_bytes).to_bytes(_META_LENGTH_BYTES, "big")
-        + outer_meta_bytes
-        + ciphertext
+    header = (
+        ENCRYPTED_V3_MAGIC
+        + bytes([_KDF_ID_PBKDF2_SHA256])
+        + _KDF_ITERATIONS.to_bytes(4, "big")
+        + salt
+        + nonce
+        + pw_check
     )
+    # Bind the entire 53-byte CHS3 header (including pw_check) as AES-GCM AAD.
+    ciphertext = AESGCM(enc_key).encrypt(nonce, inner_envelope, header)
     return WrappedEnvelope(
-        bytes_data=outer_envelope,
+        bytes_data=header + ciphertext,
         compressed=compressed,
         encrypted=True,
         sha256=checksum,
@@ -297,6 +354,38 @@ def _parse_raw_envelope(
     if not isinstance(parsed, dict):
         return None
     return parsed, meta_bytes, decoded_bytes[meta_end:]
+
+
+def _decrypt_v3_envelope(decoded_bytes: bytes, password: str | None) -> tuple[bytes, int]:
+    parsed = _parse_v3_header(decoded_bytes)
+    if parsed is None:
+        raise CorruptedPGNError("Encrypted CHS3 header is truncated or malformed.")
+    kdf_id, iterations, salt, nonce, expected_check, header = parsed
+    ciphertext = decoded_bytes[ENCRYPTED_V3_HEADER_BYTES:]
+
+    if not password:
+        raise PasswordRequiredError(
+            "This PGN is password-protected. Enter the password to decode it."
+        )
+    if kdf_id != _KDF_ID_PBKDF2_SHA256:
+        raise CorruptedPGNError(f"Unsupported encryption KDF ID: {kdf_id}.")
+    if not (_MIN_KDF_ITERATIONS <= iterations <= _MAX_KDF_ITERATIONS):
+        raise CorruptedPGNError("Invalid key derivation iteration count in PGN metadata.")
+
+    derived = _derive_key(password, salt, iterations, length=64)
+    enc_key, check_key = derived[:32], derived[32:]
+    if not hmac.compare_digest(_compute_pw_check(check_key), expected_check):
+        raise DecryptionError(
+            "Wrong password or the encrypted data was modified."
+        )
+
+    try:
+        inner_bytes = AESGCM(enc_key).decrypt(nonce, ciphertext, header)
+    except InvalidTag as exc:
+        raise DecryptionError(
+            "Wrong password or the encrypted data was modified."
+        ) from exc
+    return inner_bytes, len(ciphertext)
 
 
 def _decrypt_outer_envelope(
@@ -351,7 +440,12 @@ def _verify_checksum(meta: dict[str, object], payload: bytes) -> tuple[bool, str
 
 
 def _unwrap_inner_v2(
-    meta: dict[str, object], body: bytes, *, encrypted: bool, stored_size: int
+    meta: dict[str, object],
+    body: bytes,
+    *,
+    encrypted: bool,
+    stored_size: int,
+    envelope_version: int = 2,
 ) -> EnvelopeData:
     if (
         meta.get("kind") not in ("text", "file")
@@ -380,14 +474,28 @@ def _unwrap_inner_v2(
         checksum_verified=checksum_verified,
         sha256=sha256,
         stored_size=stored_size,
-        envelope_version=2,
+        envelope_version=envelope_version,
     )
 
 
 def unwrap_payload(
     decoded_bytes: bytes, *, password: str | None = None
 ) -> EnvelopeData:
-    """Extract metadata from CHS2 or legacy CHS1 envelopes, or fall back to raw."""
+    """Extract metadata from CHS3, CHS2, or legacy CHS1 envelopes, or fall back to raw."""
+    if decoded_bytes.startswith(ENCRYPTED_V3_MAGIC):
+        inner_bytes, ciphertext_len = _decrypt_v3_envelope(decoded_bytes, password)
+        inner = _parse_raw_envelope(inner_bytes, ENVELOPE_MAGIC)
+        if inner is None:
+            raise CorruptedPGNError("Decrypted data does not contain a valid envelope.")
+        inner_meta, _, inner_body = inner
+        return _unwrap_inner_v2(
+            inner_meta,
+            inner_body,
+            encrypted=True,
+            stored_size=ciphertext_len,
+            envelope_version=3,
+        )
+
     parsed_v2 = _parse_raw_envelope(decoded_bytes, ENVELOPE_MAGIC)
     if parsed_v2 is not None:
         meta, meta_bytes, body = parsed_v2

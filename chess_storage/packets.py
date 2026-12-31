@@ -23,6 +23,7 @@ from .codec import (
     encode_bytes_single_game_with_stats,
     read_game_silent,
 )
+from .envelope import verify_early_password_check
 
 # CHP1 (12B) and CHP2 (13B, attempt after total_games) stay read-only for backward compat.
 # CHP3 places the 1-byte attempt nonce immediately after the magic bytes so every
@@ -439,10 +440,11 @@ def encode_to_packet_file(
 def _decode_packet_stream(
     handle: io.TextIOBase,
     *,
+    password: str | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> StreamDecodeResult:
-    """Single-pass streaming decoder supporting CHP2/CHP1 packets and legacy PGNs."""
+    """Single-pass streaming decoder supporting CHP3/CHP2/CHP1 packets and legacy PGNs."""
     # Validate syntax line-by-line in O(1) memory before parsing games.
     handle.seek(0)
     _validate_pgn_lines(handle)
@@ -488,6 +490,12 @@ def _decode_packet_stream(
             full_moves=f_count,
         )
 
+    # Early password verification: if Game 1 carries a CHS3 header, verify before
+    # spawning workers or decoding Games 2..N.
+    early_checked = False
+    if first_packet.game_index == 1:
+        early_checked = verify_early_password_check(first_packet.chunk, password)
+
     packets: list[_ParsedPacket] = [first_packet]
     non_packet_positions: list[int] = []
     game_count = 1
@@ -498,8 +506,7 @@ def _decode_packet_stream(
         progress_cb(1, first_packet.total_games)
 
     if first_packet.total_games >= _PARALLEL_THRESHOLD_GAMES:
-        # Parallel decode path for large multi-game CHP2/CHP1 files.
-        remaining_blocks: list[tuple[int, str]] = []
+        # Parallel decode path for large multi-game CHP3/CHP2/CHP1 files.
         block_iter = _iter_pgn_game_blocks(handle)
         game_idx = 1
         batch: list[tuple[int, str]] = []
@@ -523,6 +530,7 @@ def _decode_packet_stream(
         if batches:
             executor = ProcessPoolExecutor(max_workers=_worker_count())
             error_msg: str | None = None
+            early_auth_error: Exception | None = None
             try:
                 futures = {executor.submit(_decode_block_batch, b) for b in batches}
                 while futures:
@@ -541,19 +549,33 @@ def _decode_packet_stream(
                             if parsed is None:
                                 non_packet_positions.append(gnum)
                             else:
+                                if not early_checked and parsed.game_index == 1:
+                                    try:
+                                        early_checked = verify_early_password_check(
+                                            parsed.chunk, password
+                                        )
+                                    except Exception as auth_exc:
+                                        early_auth_error = auth_exc
+                                        break
                                 packets.append(parsed)
                             completed += 1
-                        if error_msg is not None:
+                        if error_msg is not None or early_auth_error is not None:
                             break
                         if progress_cb is not None:
                             progress_cb(completed, est_total)
-                    if error_msg is not None:
+                    if error_msg is not None or early_auth_error is not None:
                         break
             finally:
                 executor.shutdown(
-                    wait=not (error_msg is not None or (cancel_event and cancel_event.is_set())),
+                    wait=not (
+                        error_msg is not None
+                        or early_auth_error is not None
+                        or (cancel_event and cancel_event.is_set())
+                    ),
                     cancel_futures=True,
                 )
+            if early_auth_error is not None:
+                raise early_auth_error
             if error_msg is not None:
                 raise CorruptedPGNError(error_msg)
     else:
@@ -583,6 +605,8 @@ def _decode_packet_stream(
             if parsed is None:
                 non_packet_positions.append(game_count)
             else:
+                if not early_checked and parsed.game_index == 1:
+                    early_checked = verify_early_password_check(parsed.chunk, password)
                 packets.append(parsed)
 
             if progress_cb is not None and (
@@ -670,22 +694,28 @@ def _count_stats_stream(handle: io.TextIOBase) -> tuple[int, int, int]:
 def decode_packet_file(
     pgn_path: Path,
     *,
+    password: str | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> StreamDecodeResult:
     """Decode a PGN file on disk in a single streaming pass with progress/cancel."""
     with pgn_path.open("r", encoding="utf-8-sig") as handle:
         return _decode_packet_stream(
-            handle, progress_cb=progress_cb, cancel_event=cancel_event
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
         )
 
 
-def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
-    """Decode CHP2/CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
+def decode_packet_pgn(
+    pgn_text: str, *, password: str | None = None
+) -> tuple[bytes, PacketDecodeInfo | None]:
+    """Decode CHP3/CHP2/CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
     if not isinstance(pgn_text, str):
         raise TypeError(f"Expected PGN text as str, got {type(pgn_text).__name__}.")
     if not pgn_text.strip():
         raise IncompletePGNError("PGN text is empty.")
 
-    res = _decode_packet_stream(io.StringIO(pgn_text))
+    res = _decode_packet_stream(io.StringIO(pgn_text), password=password)
     return res.decoded_bytes, res.packet_info

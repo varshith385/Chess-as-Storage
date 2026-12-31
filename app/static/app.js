@@ -4,6 +4,15 @@
   const state = {
     maxUploadBytes: 3 * 1024 * 1024,
     maxPgnBytes: 96 * 1024 * 1024,
+    minPasswordLength: 8,
+    speed: {
+      bytes_per_game: 128,
+      encode_games_per_sec: 30,
+      decode_games_per_sec: 45,
+      encode_games_per_sec_parallel: 100,
+      decode_games_per_sec_parallel: 150,
+      parallel_threshold_games: 24,
+    },
     encodeMode: "text",
     decodeMode: "paste",
     encodedPgnPreview: "",
@@ -71,6 +80,131 @@
   const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"];
 
   const $ = (id) => document.getElementById(id);
+
+  const EYE_ICON =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/>' +
+    '<circle cx="12" cy="12" r="3"/>' +
+    "</svg>";
+
+  const EYE_OFF_ICON =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.77 21.77 0 0 1 5.06-5.94"/>' +
+    '<path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.77 21.77 0 0 1-3.17 4.35"/>' +
+    '<path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/>' +
+    '<line x1="1" y1="1" x2="23" y2="23"/>' +
+    "</svg>";
+
+  function formatDuration(seconds) {
+    const s = Math.max(1, Math.round(seconds));
+    if (s < 60) return `~${s}s`;
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `~${mins}m ${rem}s` : `~${mins}m`;
+  }
+
+  function evaluatePasswordStrength(pw) {
+    if (!pw) return { score: 0, label: "", cls: "" };
+    if (pw.length < state.minPasswordLength) {
+      return { score: 1, label: "Too short", cls: "level-weak" };
+    }
+    let classes = 0;
+    if (/[a-z]/.test(pw)) classes += 1;
+    if (/[A-Z]/.test(pw)) classes += 1;
+    if (/\d/.test(pw)) classes += 1;
+    if (/[^a-zA-Z0-9]/.test(pw)) classes += 1;
+
+    if (pw.length >= 16 && classes >= 3) return { score: 4, label: "Strong", cls: "level-strong" };
+    if (pw.length >= 12 && classes >= 3) return { score: 3, label: "Good", cls: "level-good" };
+    if (pw.length >= 10 && classes >= 2) return { score: 2, label: "Fair", cls: "level-fair" };
+    return { score: 1, label: "Weak", cls: "level-weak" };
+  }
+
+  function updatePasswordStrengthUI() {
+    const pw = $("encode-password").value;
+    const wrap = $("password-strength-wrap");
+    const confirmGroup = $("encode-confirm-group");
+    if (!pw) {
+      wrap.classList.add("hidden");
+      confirmGroup.classList.add("hidden");
+      $("encode-password-confirm").value = "";
+      return;
+    }
+    const result = evaluatePasswordStrength(pw);
+    const bar = $("password-strength-bar");
+    bar.value = result.score;
+    bar.className = `strength-bar ${result.cls}`;
+    $("password-strength-label").textContent = result.label;
+    wrap.classList.remove("hidden");
+    confirmGroup.classList.remove("hidden");
+  }
+
+  function wirePasswordToggles() {
+    document.querySelectorAll("[data-toggle-password]").forEach((btn) => {
+      btn.innerHTML = EYE_ICON;
+      btn.addEventListener("click", () => {
+        const input = $(btn.dataset.togglePassword);
+        if (!input) return;
+        const showing = input.type === "text";
+        input.type = showing ? "password" : "text";
+        btn.innerHTML = showing ? EYE_ICON : EYE_OFF_ICON;
+        const label = showing ? "Show password" : "Hide password";
+        btn.setAttribute("aria-label", label);
+        btn.setAttribute("aria-pressed", String(!showing));
+        btn.title = label;
+      });
+    });
+  }
+
+  function estimateEncodeTime() {
+    const el = $("encode-estimate");
+    let byteLen = 0;
+    if (state.encodeMode === "text") {
+      byteLen = new TextEncoder().encode($("encode-text").value).length;
+    } else {
+      byteLen = $("encode-file").files?.[0]?.size || 0;
+    }
+    if (byteLen === 0) {
+      el.classList.add("hidden");
+      return;
+    }
+    const sp = state.speed;
+    const approxEnvBytes = byteLen + 180;
+    const games = Math.max(1, Math.ceil(approxEnvBytes / (sp.bytes_per_game || 128)));
+    const isParallel = games >= (sp.parallel_threshold_games || 24);
+    const rate = isParallel ? sp.encode_games_per_sec_parallel : sp.encode_games_per_sec;
+    const overhead = (isParallel ? 5 : 0) + ($("encode-password").value ? 0.5 : 0);
+    const seconds = overhead + games / Math.max(1, rate);
+    el.textContent = `Estimated: ~${games.toLocaleString()} ${games === 1 ? "game" : "games"} · ${formatDuration(seconds)}`;
+    el.classList.remove("hidden");
+  }
+
+  function estimateDecodeTime() {
+    const el = $("decode-estimate");
+    let byteLen = 0;
+    if (state.decodeMode === "paste") {
+      const txt = $("decode-pgn-text").value;
+      if (!txt.trim()) {
+        el.classList.add("hidden");
+        return;
+      }
+      byteLen = new TextEncoder().encode(txt).length;
+    } else {
+      byteLen = $("decode-pgn-file").files?.[0]?.size || 0;
+      if (byteLen === 0) {
+        el.classList.add("hidden");
+        return;
+      }
+    }
+    const sp = state.speed;
+    const games = Math.max(1, Math.round(byteLen / 2050));
+    const isParallel = games >= (sp.parallel_threshold_games || 24);
+    const rate = isParallel ? sp.decode_games_per_sec_parallel : sp.decode_games_per_sec;
+    const overhead = (isParallel ? 4 : 0) + ($("decode-password").value ? 0.5 : 0);
+    const seconds = overhead + games / Math.max(1, rate);
+    el.textContent = `Estimated: ~${games.toLocaleString()} ${games === 1 ? "game" : "games"} · ${formatDuration(seconds)}`;
+    el.classList.remove("hidden");
+  }
 
   function formatBytes(bytes) {
     if (bytes < 1024) return `${bytes} B`;
@@ -284,7 +418,16 @@
     const prefix = kind === "encode" ? "encode" : "decode";
     const pct = Math.round((job.progress || 0) * 100);
     $(`${prefix}-progress-bar`).value = pct;
-    $(`${prefix}-progress-text`).textContent = `${job.message || "Working…"} (${pct}%)`;
+    let extra = "";
+    if (typeof job.eta_seconds === "number" && job.eta_seconds >= 0 && job.status === "running") {
+      extra =
+        job.eta_seconds === 0
+          ? " · finishing…"
+          : ` · ${formatDuration(job.eta_seconds)} remaining`;
+    } else if (job.status === "running" && job.total_games > 10) {
+      extra = " · estimating time…";
+    }
+    $(`${prefix}-progress-text`).textContent = `${job.message || "Working…"} (${pct}%)${extra}`;
     $(`${prefix}-progress`).classList.remove("hidden");
   }
 
@@ -646,6 +789,12 @@
       const cfg = await res.json();
       state.maxUploadBytes = cfg.max_upload_bytes;
       state.maxPgnBytes = cfg.max_pgn_bytes;
+      if (typeof cfg.min_password_length === "number") {
+        state.minPasswordLength = cfg.min_password_length;
+      }
+      if (cfg.speed) {
+        state.speed = cfg.speed;
+      }
 
       const uploadText = formatBytes(state.maxUploadBytes);
       const pgnText = formatBytes(state.maxPgnBytes);
@@ -692,7 +841,22 @@
     formData.append("mode", state.encodeMode);
     const encodePassword = $("encode-password").value;
     if (encodePassword) {
+      if (encodePassword.length < state.minPasswordLength) {
+        showError(
+          "encode-error",
+          `Password must be at least ${state.minPasswordLength} characters long.`
+        );
+        $("encode-password").focus();
+        return;
+      }
+      const confirmPassword = $("encode-password-confirm").value;
+      if (encodePassword !== confirmPassword) {
+        showError("encode-error", "Passwords do not match.");
+        $("encode-password-confirm").focus();
+        return;
+      }
       formData.append("password", encodePassword);
+      formData.append("password_confirm", confirmPassword);
     }
 
     if (state.encodeMode === "text") {
@@ -788,6 +952,9 @@
     $("encode-text").value = "";
     $("encode-file").value = "";
     $("encode-password").value = "";
+    $("encode-password-confirm").value = "";
+    updatePasswordStrengthUI();
+    estimateEncodeTime();
     $("encode-file-label").textContent = "Drop a file here or click to browse";
     $("encode-result").classList.add("hidden");
     $("many-games-disclaimer").classList.add("hidden");
@@ -1033,6 +1200,7 @@
         },
         (error) => {
           setBusy(submitBtn, false, "Decode PGN", "Decoding…");
+          state.decodedResult = null;
           clearImagePreview();
           $("decode-result").classList.add("hidden");
           showError("decode-error", error.message);
@@ -1063,6 +1231,7 @@
     $("decode-pgn-file").value = "";
     $("decode-password").value = "";
     $("decode-password").classList.remove("input-attention");
+    estimateDecodeTime();
     $("decode-file-label").textContent = "Drop a .pgn file here or click to browse";
     $("decode-result").classList.add("hidden");
     clearImagePreview();
@@ -1081,5 +1250,16 @@
     triggerDownloadUrl(result.download_url, result.filename);
   });
 
+  $("encode-password").addEventListener("input", () => {
+    updatePasswordStrengthUI();
+    estimateEncodeTime();
+  });
+  $("encode-text").addEventListener("input", estimateEncodeTime);
+  $("encode-file").addEventListener("change", estimateEncodeTime);
+  $("decode-pgn-text").addEventListener("input", estimateDecodeTime);
+  $("decode-pgn-file").addEventListener("change", estimateDecodeTime);
+  $("decode-password").addEventListener("input", estimateDecodeTime);
+
+  wirePasswordToggles();
   loadConfig();
 })();
