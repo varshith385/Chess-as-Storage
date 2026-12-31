@@ -415,13 +415,12 @@ def encode_to_packet_file(
 
         handle.write("\n")
         pgn_size += 1
+        if preview_bytes < _PREVIEW_MAX_BYTES:
+            preview_chunks.append("\n")
+            preview_bytes += 1
 
     pgn_preview = "".join(preview_chunks)
-    if pgn_size > len(pgn_preview.encode("utf-8")):
-        pgn_truncated = True
-    else:
-        pgn_preview = pgn_preview + "\n"
-        pgn_truncated = False
+    pgn_truncated = pgn_size > len(pgn_preview.encode("utf-8"))
 
     return StreamEncodeResult(
         file_id=fid.hex(),

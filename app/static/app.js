@@ -1,5 +1,6 @@
 (() => {
   const MANY_GAMES_THRESHOLD = 20;
+  const COPY_PGN_MAX_BYTES = 1024 * 1024;
 
   const state = {
     maxUploadBytes: 3 * 1024 * 1024,
@@ -16,6 +17,8 @@
     encodeMode: "text",
     decodeMode: "paste",
     encodedPgnPreview: "",
+    encodedPgnSize: 0,
+    encodedFullPgn: null,
     encodedPgnTruncated: false,
     encodedDownloadUrl: null,
     encodedGames: [],
@@ -896,6 +899,8 @@
         (data) => {
           setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
           state.encodedPgnPreview = data.pgn_preview || "";
+          state.encodedPgnSize = data.stats.pgn_size || 0;
+          state.encodedFullPgn = null;
           state.encodedPgnTruncated = Boolean(data.pgn_truncated);
           state.encodedDownloadUrl = data.download_url;
           state.encodedGames = Array.isArray(data.games) ? data.games : [];
@@ -909,11 +914,22 @@
           $("many-games-disclaimer").classList.toggle("hidden", !tooManyForChesscom);
           renderGamesList(tooManyForChesscom ? [] : state.encodedGames);
 
-          $("copy-pgn").classList.toggle("hidden", state.encodedPgnTruncated);
+          const copyBtn = $("copy-pgn");
+          copyBtn.classList.remove("hidden");
+          const tooBigToCopy = state.encodedPgnSize > COPY_PGN_MAX_BYTES;
+          copyBtn.disabled = tooBigToCopy;
+          copyBtn.title = tooBigToCopy
+            ? "PGN is over 1 MB — use Download .pgn instead"
+            : "Copy all encoded games";
+
           const previewNote = $("encode-preview-note");
-          if (state.encodedPgnTruncated) {
+          if (tooBigToCopy) {
             previewNote.textContent =
-              `Showing first ${formatBytes(state.encodedPgnPreview.length)} of ${formatBytes(data.stats.pgn_size)}. Use Download .pgn for the full file.`;
+              `Showing first ${formatBytes(state.encodedPgnPreview.length)} of ${formatBytes(state.encodedPgnSize)}. Copy PGN is disabled above 1 MB — use Download .pgn.`;
+            previewNote.classList.remove("hidden");
+          } else if (state.encodedPgnTruncated) {
+            previewNote.textContent =
+              `Showing first ${formatBytes(state.encodedPgnPreview.length)} of ${formatBytes(state.encodedPgnSize)}. Copy PGN fetches all games; Download .pgn saves the file.`;
             previewNote.classList.remove("hidden");
           } else {
             previewNote.textContent = "";
@@ -961,11 +977,15 @@
     $("encode-preview-note").classList.add("hidden");
     $("save-chesscom").classList.remove("hidden");
     $("copy-pgn").classList.remove("hidden");
+    $("copy-pgn").disabled = false;
+    $("copy-pgn").title = "";
     resetChesscomPanel();
     renderGamesList([]);
     setReplays([], false);
     clearError("encode-error");
     state.encodedPgnPreview = "";
+    state.encodedPgnSize = 0;
+    state.encodedFullPgn = null;
     state.encodedPgnTruncated = false;
     state.encodedDownloadUrl = null;
     state.encodedGames = [];
@@ -1052,9 +1072,38 @@
     }
   });
 
-  $("copy-pgn").addEventListener("click", () => {
-    if (state.encodedPgnTruncated || !state.encodedPgnPreview) return;
-    copyText($("copy-pgn"), state.encodedPgnPreview, "Copy PGN");
+  $("copy-pgn").addEventListener("click", async () => {
+    const copyBtn = $("copy-pgn");
+    if (copyBtn.disabled || state.encodedPgnSize > COPY_PGN_MAX_BYTES) return;
+
+    if (!state.encodedPgnTruncated) {
+      if (!state.encodedPgnPreview) return;
+      await copyText(copyBtn, state.encodedPgnPreview, "Copy PGN");
+      return;
+    }
+
+    if (state.encodedFullPgn) {
+      await copyText(copyBtn, state.encodedFullPgn, "Copy PGN");
+      return;
+    }
+
+    if (!state.encodedDownloadUrl) return;
+    copyBtn.disabled = true;
+    copyBtn.textContent = "Fetching…";
+    try {
+      const res = await fetch(state.encodedDownloadUrl);
+      if (!res.ok) throw new Error("Could not fetch full PGN.");
+      const fullText = await res.text();
+      state.encodedFullPgn = fullText;
+      copyBtn.disabled = false;
+      await copyText(copyBtn, fullText, "Copy PGN");
+    } catch {
+      copyBtn.disabled = false;
+      copyBtn.textContent = "Copy failed";
+      setTimeout(() => {
+        copyBtn.textContent = "Copy PGN";
+      }, 1500);
+    }
   });
 
   $("save-chesscom").addEventListener("click", async () => {

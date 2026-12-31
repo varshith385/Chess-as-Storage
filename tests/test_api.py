@@ -996,6 +996,30 @@ def test_config_speed_estimate_and_password_ui_elements() -> None:
     assert 'id="decode-estimate"' in html
 
 
+def test_small_result_not_truncated_and_copy_pgn_present() -> None:
+    # A 2-game (~3.1 KB) encode must NOT be flagged truncated and must expose full PGN preview.
+    start = client.post("/api/jobs/encode", data={"mode": "text", "text": "hello world!"})
+    assert start.status_code == 202
+    job = _wait_for_job(start.json()["job_id"])
+    assert job["status"] == "done"
+    res = job["result"]
+
+    assert res["stats"]["game_count"] == 2
+    assert res["stats"]["pgn_size"] < 4096
+    assert res["pgn_truncated"] is False
+
+    dl = client.get(res["download_url"])
+    assert dl.status_code == 200
+    assert res["pgn_preview"] == dl.text
+    assert res["pgn_preview"].count("[Event ") == 2
+
+    html = client.get("/").text
+    copy_pos = html.index('id="copy-pgn"')
+    dl_pos = html.index('id="download-pgn"')
+    assert copy_pos < dl_pos
+
+
+
 
 
 
