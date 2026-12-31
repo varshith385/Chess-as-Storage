@@ -75,9 +75,9 @@
             <textarea
               id="encode-text"
               rows="5"
-              placeholder="Type anything — English, Telugu (నమస్కారం), emoji ♟️🎉, code..."
+              placeholder="Write your message here…"
             ></textarea>
-            <div class="hint" id="encode-text-hint">Max size: 3 MB. Encoded as UTF-8 with metadata stored inside the moves.</div>
+            <div class="hint" id="encode-text-hint">Supports any language and emoji · Max size: 3 MB · Metadata stays inside the moves.</div>
           </div>
 
           <div id="encode-file-group" class="field-group hidden">
@@ -92,9 +92,18 @@
                     <line x1="12" y1="3" x2="12" y2="15"/>
                   </svg>
                 </span>
-                <strong id="encode-file-label">Drop a file here or click to browse</strong>
+                <strong id="encode-file-label">Drop a file here, paste with Ctrl+V, or click to browse</strong>
                 <span id="encode-file-hint">Any file type · Max 3 MB · Filename &amp; type stay inside the encoded moves</span>
               </div>
+            </div>
+            <div class="file-extra-row">
+              <button id="encode-paste-clipboard" class="btn btn-secondary btn-small" type="button">
+                Paste from clipboard
+              </button>
+              <span class="hint">Works for screenshots and copied images.</span>
+            </div>
+            <div id="encode-file-preview-wrap" class="image-preview-wrap encode-file-preview hidden">
+              <img id="encode-file-preview" alt="Selected image preview" />
             </div>
           </div>
 
@@ -146,8 +155,9 @@
           <p id="encode-estimate" class="estimate-line hidden" role="status"></p>
 
           <div class="actions">
-            <button id="encode-submit" class="btn btn-primary" type="submit">Encode to PGN</button>
+            <button id="encode-submit" class="btn btn-primary" type="submit" disabled>Encode to PGN</button>
             <button id="encode-clear" class="btn btn-ghost" type="button">Clear</button>
+            <span id="encode-empty-hint" class="empty-hint" role="status">Add a message or file first</span>
           </div>
         </form>
 

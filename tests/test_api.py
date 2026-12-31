@@ -54,18 +54,71 @@ def test_encode_and_decode_text_round_trip() -> None:
     assert base64.b64decode(dec_json["data_base64"]) == message.encode("utf-8")
 
 
-def test_encode_empty_text() -> None:
-    enc = client.post("/api/encode", data={"mode": "text", "text": ""})
-    assert enc.status_code == 200
-    enc_json = enc.json()
-    assert enc_json["stats"]["original_size"] == 0
-    assert enc_json["stats"]["expansion_ratio"] is None
+def test_encode_rejects_empty_and_preserves_spaces_and_legacy_empty_decodes() -> None:
+    from chess_storage.envelope import wrap_payload_with_info
 
-    dec = client.post("/api/decode", data={"pgn_text": enc_json["pgn"]})
-    assert dec.status_code == 200
-    dec_json = dec.json()
+    for bad_text in ("", "   ", "\n\t  "):
+        enc = client.post("/api/encode", data={"mode": "text", "text": bad_text})
+        assert enc.status_code == 400
+        assert "add a message or file first" in enc.json()["detail"].lower()
+
+        job_enc = client.post(
+            "/api/jobs/encode", data={"mode": "text", "text": bad_text}
+        )
+        assert job_enc.status_code == 400
+        assert "add a message or file first" in job_enc.json()["detail"].lower()
+
+    empty_file_enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("empty.txt", b"", "text/plain")},
+    )
+    assert empty_file_enc.status_code == 400
+    assert "empty" in empty_file_enc.json()["detail"].lower()
+
+    empty_file_job = client.post(
+        "/api/jobs/encode",
+        data={"mode": "file"},
+        files={"file": ("empty.txt", b"", "text/plain")},
+    )
+    assert empty_file_job.status_code == 400
+    assert "empty" in empty_file_job.json()["detail"].lower()
+
+    # Exact leading/trailing spaces and newlines must be preserved for valid messages.
+    spaced = "  keep my spaces!\n  "
+    enc_spaced = client.post("/api/encode", data={"mode": "text", "text": spaced})
+    assert enc_spaced.status_code == 200
+    dec_spaced = client.post("/api/decode", data={"pgn_text": enc_spaced.json()["pgn"]})
+    assert dec_spaced.status_code == 200
+    assert dec_spaced.json()["text_preview"] == spaced
+
+    # Previously encoded empty PGNs must still decode cleanly.
+    wrapped = wrap_payload_with_info(
+        kind="text",
+        filename="message.txt",
+        content_type="text/plain; charset=utf-8",
+        data=b"",
+    )
+    legacy_empty_pgn = encode_bytes(wrapped.bytes_data)
+    dec_legacy = client.post("/api/decode", data={"pgn_text": legacy_empty_pgn})
+    assert dec_legacy.status_code == 200
+    dec_json = dec_legacy.json()
     assert dec_json["text_preview"] == ""
     assert dec_json["stats"]["original_size"] == 0
+    assert dec_json["stats"]["expansion_ratio"] is None
+
+
+def test_input_ux_and_clipboard_elements_present() -> None:
+    html = client.get("/").text
+    assert 'placeholder="Write your message here…"' in html
+    assert "Supports any language and emoji" in html
+    assert 'id="encode-text-hint"' in html
+    assert html.index("Supports any language and emoji") > html.index('id="encode-text-hint"')
+    assert 'id="encode-paste-clipboard"' in html
+    assert 'id="encode-file-preview"' in html
+    assert 'id="encode-empty-hint"' in html
+    assert 'Add a message or file first' in html
+    assert 'id="encode-submit" class="btn btn-primary" type="submit" disabled' in html
 
 
 def test_file_metadata_survives_rewritten_pgn_headers() -> None:

@@ -1,6 +1,19 @@
 (() => {
   const MANY_GAMES_THRESHOLD = 20;
   const COPY_PGN_MAX_BYTES = 1024 * 1024;
+  const ENCODE_FILE_EMPTY_LABEL = "Drop a file here, paste with Ctrl+V, or click to browse";
+  const PREVIEWABLE_IMAGE_TYPES = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+  ]);
+  const IMAGE_EXT_BY_TYPE = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+  };
 
   const state = {
     maxUploadBytes: 3 * 1024 * 1024,
@@ -24,6 +37,8 @@
     encodedGames: [],
     copiedGames: new Set(),
     encodedPgnFilename: "message.pgn",
+    selectedFile: null,
+    encodeFilePreviewUrl: null,
     decodedResult: null,
     imagePreviewUrl: null,
     replays: [],
@@ -165,7 +180,7 @@
     if (state.encodeMode === "text") {
       byteLen = new TextEncoder().encode($("encode-text").value).length;
     } else {
-      byteLen = $("encode-file").files?.[0]?.size || 0;
+      byteLen = state.selectedFile?.size || 0;
     }
     if (byteLen === 0) {
       el.classList.add("hidden");
@@ -397,6 +412,120 @@
     replayClass(isText ? $("encode-text-group") : $("encode-file-group"), isText ? "anim-swap-left" : "anim-swap-right");
     clearError("encode-error");
     estimateEncodeTime();
+    updateEncodeSubmitState();
+  }
+
+  function clearEncodeFilePreview() {
+    if (state.encodeFilePreviewUrl) {
+      URL.revokeObjectURL(state.encodeFilePreviewUrl);
+      state.encodeFilePreviewUrl = null;
+    }
+    const img = $("encode-file-preview");
+    if (img) {
+      img.removeAttribute("src");
+      img.alt = "Selected image preview";
+    }
+    $("encode-file-preview-wrap")?.classList.add("hidden");
+  }
+
+  function updateEncodeSubmitState() {
+    const submitBtn = $("encode-submit");
+    const hint = $("encode-empty-hint");
+    if (!submitBtn || !hint) return;
+
+    let ready = false;
+    let message = "Add a message or file first";
+
+    if (state.encodeMode === "text") {
+      ready = $("encode-text").value.trim().length > 0;
+    } else if (state.selectedFile) {
+      if (state.selectedFile.size === 0) {
+        message = "Selected file is empty — choose a non-empty file";
+      } else if (state.selectedFile.size <= state.maxUploadBytes) {
+        ready = true;
+      } else {
+        message = "";
+      }
+    }
+
+    if (!state.encodeJobId) {
+      submitBtn.disabled = !ready;
+    }
+    hint.textContent = message;
+    hint.classList.toggle("hidden", ready || !message);
+  }
+
+  function setSelectedEncodeFile(file) {
+    clearError("encode-error");
+    clearEncodeFilePreview();
+    const input = $("encode-file");
+    const label = $("encode-file-label");
+    const dropzone = $("encode-dropzone");
+
+    if (!file) {
+      state.selectedFile = null;
+      input.value = "";
+      label.textContent = ENCODE_FILE_EMPTY_LABEL;
+      dropzone.classList.remove("has-file");
+      estimateEncodeTime();
+      updateEncodeSubmitState();
+      return;
+    }
+
+    if (file.size > state.maxUploadBytes) {
+      state.selectedFile = null;
+      input.value = "";
+      label.textContent = ENCODE_FILE_EMPTY_LABEL;
+      dropzone.classList.remove("has-file");
+      showError(
+        "encode-error",
+        `"${file.name}" is ${formatBytes(file.size)}, which exceeds the ${formatBytes(state.maxUploadBytes)} upload limit.`
+      );
+      estimateEncodeTime();
+      updateEncodeSubmitState();
+      return;
+    }
+
+    state.selectedFile = file;
+    label.textContent = `${file.name} (${formatBytes(file.size)})`;
+    dropzone.classList.add("has-file");
+
+    // Keep the native input synced when possible (pasted/dropped files).
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+    } catch {
+      // Fallback relies on state.selectedFile directly during submit.
+    }
+
+    const mime = (file.type || "").toLowerCase();
+    if (file.size > 0 && PREVIEWABLE_IMAGE_TYPES.has(mime)) {
+      state.encodeFilePreviewUrl = URL.createObjectURL(file);
+      const img = $("encode-file-preview");
+      img.src = state.encodeFilePreviewUrl;
+      img.alt = `Preview of ${file.name}`;
+      $("encode-file-preview-wrap").classList.remove("hidden");
+    }
+
+    estimateEncodeTime();
+    updateEncodeSubmitState();
+  }
+
+  function fileFromClipboardBlob(blob, baseName = "screenshot") {
+    const mime = (blob.type || "").toLowerCase();
+    const ext = IMAGE_EXT_BY_TYPE[mime] || "";
+    const existingName = typeof blob.name === "string" ? blob.name.trim() : "";
+    if (blob instanceof File && existingName) {
+      return blob;
+    }
+    return new File([blob], `${baseName}${ext}`, {
+      type: mime || "application/octet-stream",
+    });
+  }
+
+  function isEncodeTabActive() {
+    return !$("panel-encode").classList.contains("hidden");
   }
 
   function setDecodeMode(mode) {
@@ -413,18 +542,22 @@
     estimateDecodeTime();
   }
 
-  function wireDropzone(dropzoneId, inputId, labelId, emptyLabel) {
+  function wireDropzone(dropzoneId, inputId, labelId, emptyLabel, onFileChange) {
     const dropzone = $(dropzoneId);
     const input = $(inputId);
     const label = $(labelId);
 
-    const updateLabel = () => {
-      const file = input.files?.[0];
+    const handleFile = () => {
+      const file = input.files?.[0] || null;
+      if (onFileChange) {
+        onFileChange(file);
+        return;
+      }
       label.textContent = file ? `${file.name} (${formatBytes(file.size)})` : emptyLabel;
       dropzone.classList.toggle("has-file", Boolean(file));
     };
 
-    input.addEventListener("change", updateLabel);
+    input.addEventListener("change", handleFile);
     dropzone.addEventListener("dragover", (event) => {
       event.preventDefault();
       dropzone.classList.add("dragover");
@@ -434,8 +567,12 @@
       event.preventDefault();
       dropzone.classList.remove("dragover");
       if (event.dataTransfer?.files?.length) {
-        input.files = event.dataTransfer.files;
-        updateLabel();
+        if (onFileChange) {
+          onFileChange(event.dataTransfer.files[0]);
+        } else {
+          input.files = event.dataTransfer.files;
+          handleFile();
+        }
       }
     });
   }
@@ -866,7 +1003,7 @@
       const uploadText = formatBytes(state.maxUploadBytes);
       const pgnText = formatBytes(state.maxPgnBytes);
       $("encode-text-hint").textContent =
-        `Max size: ${uploadText}. Encoded as UTF-8 with metadata stored inside the moves.`;
+        `Supports any language and emoji · Max size: ${uploadText} · Metadata stays inside the moves.`;
       $("encode-file-hint").textContent =
         `Any file type · Max ${uploadText} · Filename & type stay inside the encoded moves`;
       $("decode-text-hint").textContent = `Max PGN size: ${pgnText}.`;
@@ -888,7 +1025,8 @@
     "encode-dropzone",
     "encode-file",
     "encode-file-label",
-    "Drop a file here or click to browse"
+    ENCODE_FILE_EMPTY_LABEL,
+    setSelectedEncodeFile
   );
   wireDropzone(
     "decode-dropzone",
@@ -896,6 +1034,73 @@
     "decode-file-label",
     "Drop a .pgn file here or click to browse"
   );
+
+  $("encode-paste-clipboard").addEventListener("click", async () => {
+    clearError("encode-error");
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== "function") {
+      showError(
+        "encode-error",
+        "Your browser does not support the clipboard button here — press Ctrl+V instead."
+      );
+      return;
+    }
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imageType =
+          item.types.find((t) => PREVIEWABLE_IMAGE_TYPES.has(t.toLowerCase())) ||
+          item.types.find((t) => t.toLowerCase().startsWith("image/"));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          const file = fileFromClipboardBlob(blob, "clipboard-image");
+          setEncodeMode("file");
+          setSelectedEncodeFile(file);
+          return;
+        }
+      }
+      showError(
+        "encode-error",
+        "No image found on the clipboard. Copy a screenshot or image first."
+      );
+    } catch {
+      showError(
+        "encode-error",
+        "Clipboard access was blocked — press Ctrl+V on this tab instead."
+      );
+    }
+  });
+
+  document.addEventListener("paste", (event) => {
+    if (!isEncodeTabActive()) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+
+    let pastedFile = null;
+    if (clipboard.items?.length) {
+      for (const item of clipboard.items) {
+        if (item.kind === "file") {
+          pastedFile = item.getAsFile();
+          if (pastedFile) break;
+        }
+      }
+    }
+    if (!pastedFile && clipboard.files?.length) {
+      pastedFile = clipboard.files[0];
+    }
+    if (!pastedFile) return;
+
+    // Preserve normal text paste when copying rich text (e.g. HTML + plain text) inside a text input.
+    const active = document.activeElement;
+    const inTextControl =
+      active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT");
+    const hasPlainText = Array.from(clipboard.types || []).includes("text/plain");
+    if (inTextControl && hasPlainText) return;
+
+    event.preventDefault();
+    const file = fileFromClipboardBlob(pastedFile, "screenshot");
+    setEncodeMode("file");
+    setSelectedEncodeFile(file);
+  });
 
   $("encode-cancel").addEventListener("click", () => cancelActiveJob("encode"));
   $("decode-cancel").addEventListener("click", () => cancelActiveJob("decode"));
@@ -927,11 +1132,26 @@
     }
 
     if (state.encodeMode === "text") {
-      formData.append("text", $("encode-text").value);
+      const textValue = $("encode-text").value;
+      if (!textValue.trim()) {
+        showError("encode-error", "Add a message or file first.");
+        updateEncodeSubmitState();
+        return;
+      }
+      formData.append("text", textValue);
     } else {
-      const file = $("encode-file").files?.[0];
+      const file = state.selectedFile || $("encode-file").files?.[0];
       if (!file) {
-        showError("encode-error", "Please choose a file to encode.");
+        showError("encode-error", "Add a message or file first.");
+        updateEncodeSubmitState();
+        return;
+      }
+      if (file.size === 0) {
+        showError(
+          "encode-error",
+          "The selected file is empty. Please choose a non-empty file."
+        );
+        updateEncodeSubmitState();
         return;
       }
       if (file.size > state.maxUploadBytes) {
@@ -939,6 +1159,7 @@
           "encode-error",
           `File is ${formatBytes(file.size)}, which exceeds the ${formatBytes(state.maxUploadBytes)} upload limit.`
         );
+        updateEncodeSubmitState();
         return;
       }
       formData.append("file", file);
@@ -963,6 +1184,7 @@
         started.job_id,
         (data) => {
           setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          updateEncodeSubmitState();
           state.encodedPgnPreview = data.pgn_preview || "";
           state.encodedPgnSize = data.stats.pgn_size || 0;
           state.encodedFullPgn = null;
@@ -1008,6 +1230,7 @@
         },
         (error) => {
           setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          updateEncodeSubmitState();
           $("encode-result").classList.add("hidden");
     $("encode-success-badge")?.classList.add("hidden");
           resetChesscomPanel();
@@ -1017,12 +1240,14 @@
         },
         () => {
           setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          updateEncodeSubmitState();
           showError("encode-error", "Encoding cancelled.");
         }
       );
     } catch (error) {
       hideProgress("encode");
       setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+      updateEncodeSubmitState();
       showError("encode-error", error.message);
     }
   });
@@ -1034,12 +1259,15 @@
     setBusy($("encode-submit"), false, "Encode to PGN", "Encoding…");
     $("encode-text").value = "";
     $("encode-file").value = "";
+    state.selectedFile = null;
+    clearEncodeFilePreview();
     $("encode-password").value = "";
     $("encode-password-confirm").value = "";
     updatePasswordStrengthUI();
     estimateEncodeTime();
-    $("encode-file-label").textContent = "Drop a file here or click to browse";
+    $("encode-file-label").textContent = ENCODE_FILE_EMPTY_LABEL;
     $("encode-dropzone").classList.remove("has-file");
+    updateEncodeSubmitState();
     $("encode-result").classList.add("hidden");
     $("encode-success-badge")?.classList.add("hidden");
     $("many-games-disclaimer").classList.add("hidden");
@@ -1377,12 +1605,15 @@
     updatePasswordStrengthUI();
     estimateEncodeTime();
   });
-  $("encode-text").addEventListener("input", estimateEncodeTime);
-  $("encode-file").addEventListener("change", estimateEncodeTime);
+  $("encode-text").addEventListener("input", () => {
+    estimateEncodeTime();
+    updateEncodeSubmitState();
+  });
   $("decode-pgn-text").addEventListener("input", estimateDecodeTime);
   $("decode-pgn-file").addEventListener("change", estimateDecodeTime);
   $("decode-password").addEventListener("input", estimateDecodeTime);
 
   wirePasswordToggles();
+  updateEncodeSubmitState();
   loadConfig();
 })();

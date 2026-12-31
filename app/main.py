@@ -309,7 +309,11 @@ async def start_encode_job(request: Request) -> dict[str, object]:
             text_field = form.get("text")
             if isinstance(text_field, StarletteUploadFile):
                 raise HTTPException(status_code=400, detail="Text input must be plain text.")
-            raw = (text_field or "").encode("utf-8")
+            text_value = text_field or ""
+            if not text_value.strip():
+                raise HTTPException(status_code=400, detail="Add a message or file first.")
+            # Preserve exact leading/trailing spaces and newlines for valid text.
+            raw = text_value.encode("utf-8")
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
@@ -329,6 +333,12 @@ async def start_encode_job(request: Request) -> dict[str, object]:
             original_size = await _save_upload_limited(
                 uploaded, input_path, MAX_UPLOAD_BYTES
             )
+            if original_size == 0:
+                input_path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=400,
+                    detail="The selected file is empty. Please choose a non-empty file.",
+                )
             filename = sanitize_filename(uploaded.filename, default="file.bin")
             content_type = sanitize_content_type(
                 uploaded.content_type or "application/octet-stream"
@@ -515,7 +525,10 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
             text_field = form.get("text")
             if isinstance(text_field, StarletteUploadFile):
                 raise HTTPException(status_code=400, detail="Text input must be plain text.")
-            raw = (text_field or "").encode("utf-8")
+            text_value = text_field or ""
+            if not text_value.strip():
+                raise HTTPException(status_code=400, detail="Add a message or file first.")
+            raw = text_value.encode("utf-8")
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
@@ -533,6 +546,11 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
 
             # Read one byte past the limit so oversized uploads fail without loading everything.
             raw = await uploaded.read(MAX_UPLOAD_BYTES + 1)
+            if len(raw) == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="The selected file is empty. Please choose a non-empty file.",
+                )
             if len(raw) > MAX_UPLOAD_BYTES:
                 raise HTTPException(
                     status_code=413,
