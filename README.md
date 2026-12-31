@@ -178,7 +178,7 @@ Tested locally on Python 3.12 with up to 12 worker processes (`incompressible` r
 
 This repository includes [render.yaml](render.yaml) configured for Render's free tier (`0.1 CPU`, `512 MB` RAM):
 
-- **Upload / PGN / decompression limits:** `8 KB` uploads (`CHESS_STORAGE_MAX_UPLOAD_BYTES=8192`), `512 KB` PGN limit, `256 KB` decompressed limit.
+- **Upload / PGN / decompression limits:** `16 KB` uploads (`CHESS_STORAGE_MAX_UPLOAD_BYTES=16384`), `512 KB` PGN limit (`~293 KB` worst-case for 16 KB encrypted with 5 recovery games), `256 KB` decompressed limit.
 - **Resource bounds:** `CHESS_STORAGE_MAX_WORKERS=1` (no subprocess spawning), `CHESS_STORAGE_MAX_CONCURRENT_JOBS=1`, `CHESS_STORAGE_MAX_JOBS_KEPT=4`, `CHESS_STORAGE_JOB_TTL_SECONDS=300` with automatic background cleanup of temporary files.
 - **Rate limiting:** per-visitor sliding window (`10` requests / `60s`) respecting Render's proxy headers (`True-Client-Ip`, `CF-Connecting-Ip`, `X-Forwarded-For`).
 - **Public banner:** `CHESS_STORAGE_PUBLIC_SITE=true` displays the public size limit and a reminder not to upload private files.

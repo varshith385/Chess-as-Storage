@@ -22,7 +22,7 @@ def test_healthz_and_render_files_present() -> None:
     render_yaml = (root / "render.yaml").read_text(encoding="utf-8")
     assert "plan: free" in render_yaml
     assert 'PYTHON_VERSION' in render_yaml
-    assert 'value: "8192"' in render_yaml
+    assert 'value: "16384"' in render_yaml
     assert 'value: "524288"' in render_yaml
     assert 'value: "262144"' in render_yaml
     assert 'value: "1"' in render_yaml
@@ -39,11 +39,11 @@ def test_healthz_and_render_files_present() -> None:
 
 
 def test_public_render_settings_enforced_in_subprocess() -> None:
-    """Verify public Render env vars (8 KB limit, 1 worker, 1 job, rate limit, proxy IP, cleanup)."""
+    """Verify public Render env vars (16 KB limit, enc+RS5, 1 worker, 1 job, rate limit, cleanup)."""
     env = os.environ.copy()
     env.update(
         {
-            "CHESS_STORAGE_MAX_UPLOAD_BYTES": "8192",
+            "CHESS_STORAGE_MAX_UPLOAD_BYTES": "16384",
             "CHESS_STORAGE_MAX_PGN_BYTES": "524288",
             "CHESS_STORAGE_MAX_DECOMPRESSED_BYTES": "262144",
             "CHESS_STORAGE_MAX_WORKERS": "1",
@@ -59,14 +59,14 @@ def test_public_render_settings_enforced_in_subprocess() -> None:
     )
 
     script = r"""
-import base64, os, time, zlib
+import base64, json, os, time, zlib
 from fastapi.testclient import TestClient
 from app.main import app, MAX_UPLOAD_BYTES, MAX_PGN_BYTES
 from app.jobs import job_manager, MAX_CONCURRENT_JOBS, JOB_TTL_SECONDS
 from chess_storage.envelope import MAX_DECOMPRESSED_BYTES, unwrap_payload
-from chess_storage.packets import _worker_count, _should_parallelize, encode_to_packet_pgn, decode_packet_pgn
+from chess_storage.packets import _worker_count, _should_parallelize
 
-assert MAX_UPLOAD_BYTES == 8192
+assert MAX_UPLOAD_BYTES == 16384
 assert MAX_PGN_BYTES == 524288
 assert MAX_DECOMPRESSED_BYTES == 262144
 assert MAX_CONCURRENT_JOBS == 1
@@ -78,40 +78,49 @@ client = TestClient(app)
 
 # Config exposes public settings accurately.
 cfg = client.get('/api/config').json()
-assert cfg['max_upload_bytes'] == 8192
+assert cfg['max_upload_bytes'] == 16384
 assert cfg['max_pgn_bytes'] == 524288
 assert cfg['max_decompressed_bytes'] == 262144
 assert cfg['max_concurrent_jobs'] == 1
 assert cfg['public_site'] is True
 assert cfg['rate_limit_enabled'] is True
 
-# Oversized upload (> 8 KB) is rejected with 413.
+# Oversized upload (> 16 KB) is rejected with 413.
 too_big = client.post(
     '/api/encode',
     data={'mode': 'file'},
-    files={'file': ('big.bin', os.urandom(8193), 'application/octet-stream')},
+    files={'file': ('big.bin', os.urandom(16385), 'application/octet-stream')},
     headers={'True-Client-Ip': '203.0.113.10'},
 )
 assert too_big.status_code == 413
 
-# 8 KB random binary round-trip works sequentially (1 worker, no ProcessPool).
-payload_8k = os.urandom(8192)
+# Worst-case 16 KB random binary + encryption + 5 recovery games fits inside 512 KB PGN
+# and recovers cleanly even with Game 1 removed (1 worker, no ProcessPool).
+payload_16k = os.urandom(16384)
 enc = client.post(
     '/api/encode',
-    data={'mode': 'file'},
-    files={'file': ('exact8k.bin', payload_8k, 'application/octet-stream')},
+    data={
+        'mode': 'file',
+        'password': 'strong-render-password',
+        'password_confirm': 'strong-render-password',
+        'recovery_per_block': '5',
+    },
+    files={'file': ('exact16k.bin', payload_16k, 'application/octet-stream')},
     headers={'True-Client-Ip': '203.0.113.10'},
 )
 assert enc.status_code == 200
-pgn = enc.json()['pgn']
-assert len(pgn.encode('utf-8')) < MAX_PGN_BYTES
+pgn_bytes = len(enc.json()['pgn'].encode('utf-8'))
+assert pgn_bytes < MAX_PGN_BYTES
+games_missing_g1 = enc.json()['games'][1:]
 dec = client.post(
     '/api/decode',
-    data={'pgn_text': pgn},
+    data={'pgn_text': '\n\n'.join(games_missing_g1), 'password': 'strong-render-password'},
     headers={'True-Client-Ip': '203.0.113.10'},
 )
 assert dec.status_code == 200
-assert base64.b64decode(dec.json()['data_base64']) == payload_8k
+assert dec.json()['encrypted'] is True
+assert dec.json()['recovered_games'] == 1
+assert base64.b64decode(dec.json()['data_base64']) == payload_16k
 
 # 4th request from SAME visitor IP hits rate limit (429 + Retry-After).
 rl = client.post(
@@ -153,7 +162,6 @@ job_manager.prune_expired()
 assert not temp_dir.exists()
 
 # Decompression limit (256 KB) blocks a 300 KB zero-filled compressed payload.
-import json
 meta = json.dumps({'kind': 'file', 'filename': 'bomb.bin', 'content_type': 'application/octet-stream', 'compressed': True}).encode('utf-8')
 env_bytes = b'CHS2' + len(meta).to_bytes(4, 'big') + meta + zlib.compress(b'\x00' * (300 * 1024), 9)
 try:
@@ -162,7 +170,7 @@ try:
 except Exception as exc:
     assert 'limit' in str(exc).lower() or 'large' in str(exc).lower()
 
-print('PUBLIC_SETTINGS_OK')
+print(f'PUBLIC_SETTINGS_OK pgn_bytes={pgn_bytes}')
 """
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(

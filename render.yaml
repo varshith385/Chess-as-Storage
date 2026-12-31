@@ -10,7 +10,7 @@ services:
       - key: PYTHON_VERSION
         value: "3.12.10"
       - key: CHESS_STORAGE_MAX_UPLOAD_BYTES
-        value: "8192"
+        value: "16384"
       - key: CHESS_STORAGE_MAX_PGN_BYTES
         value: "524288"
       - key: CHESS_STORAGE_MAX_DECOMPRESSED_BYTES
