@@ -117,8 +117,18 @@ class _ParsedPacket:
 
 
 def _worker_count() -> int:
+    raw = os.environ.get("CHESS_STORAGE_MAX_WORKERS")
+    if raw is not None and raw.strip() != "":
+        value = int(raw.strip())
+        if value < 1:
+            raise ValueError(f"CHESS_STORAGE_MAX_WORKERS must be >= 1 (got {raw!r}).")
+        return value
     cpus = os.cpu_count() or 2
     return max(2, min(12, cpus - 2))
+
+
+def _should_parallelize(item_count: int) -> bool:
+    return _worker_count() > 1 and item_count >= _PARALLEL_THRESHOLD_GAMES
 
 
 def _check_cancel(cancel_event: threading.Event | None) -> None:
@@ -331,7 +341,7 @@ def _encode_all_games(
         encoded_by_index: dict[int, tuple[str, int, int]] = {}
         failed = False
 
-        if total_games < _PARALLEL_THRESHOLD_GAMES:
+        if not _should_parallelize(total_games):
             for done, (game_index, chunk) in enumerate(indexed_items, start=1):
                 _check_cancel(cancel_event)
                 res = _encode_single_chunk(fid, game_index, total_games, chunk)
@@ -538,7 +548,7 @@ def _encode_all_rs_games(
         encoded_by_round: dict[int, tuple[str, int, int]] = {}
         failed = False
 
-        if total_games < _PARALLEL_THRESHOLD_GAMES:
+        if not _should_parallelize(total_games):
             for done, item in enumerate(items, start=1):
                 _check_cancel(cancel_event)
                 rnum, b_idx, t_blk, s_idx, k, m, b_len, s_data = item
@@ -805,7 +815,7 @@ def _try_decode_resilient_rs_stream(
             early_checked = verify_early_password_check(parsed.shard_data, password)
         rs_packets.append((gnum, parsed))
 
-    if game_count < _PARALLEL_THRESHOLD_GAMES:
+    if not _should_parallelize(game_count):
         for batch_res in _decode_rs_block_batch(raw_blocks):
             _check_cancel(cancel_event)
             _consume_decoded(*batch_res)
@@ -1116,7 +1126,7 @@ def _decode_packet_stream(
     if progress_cb is not None:
         progress_cb(1, first_packet.total_games)
 
-    if first_packet.total_games >= _PARALLEL_THRESHOLD_GAMES:
+    if _should_parallelize(first_packet.total_games):
         # Parallel decode path for large multi-game CHP3/CHP2/CHP1 files.
         block_iter = _iter_pgn_game_blocks(handle)
         game_idx = 1

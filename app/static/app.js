@@ -1055,6 +1055,22 @@
         `Any file type · Max ${uploadText} · Filename & type stay inside the encoded moves`;
       $("decode-text-hint").textContent = `Max PGN size: ${pgnText}.`;
       $("decode-file-hint").textContent = `Max ${pgnText}`;
+
+      const publicBanner = $("public-site-banner");
+      if (publicBanner) {
+        if (cfg.public_site) {
+          const jobsNote =
+            cfg.max_concurrent_jobs === 1
+              ? "1 job at a time"
+              : `${cfg.max_concurrent_jobs} jobs at a time`;
+          publicBanner.textContent =
+            `Public demo · Max size: ${uploadText} (${jobsNote}). This runs on a shared server — please don't upload private or sensitive files.`;
+          publicBanner.classList.remove("hidden");
+        } else {
+          publicBanner.textContent = "";
+          publicBanner.classList.add("hidden");
+        }
+      }
     } catch {
       // Keep built-in defaults if config fetch fails.
     }

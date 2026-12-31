@@ -30,8 +30,20 @@ ENCRYPTED_V3_MAGIC = b"CHS3"
 _META_LENGTH_BYTES = 4
 _HEADER_BYTES = len(ENVELOPE_MAGIC) + _META_LENGTH_BYTES
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = int(raw.strip())
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer (got {raw!r}).")
+    return value
+
+
 # 32 MB covers ~10.7x compression on a 3 MB upload while bounding bomb amplification.
-MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = _env_positive_int(
+    "CHESS_STORAGE_MAX_DECOMPRESSED_BYTES", 32 * 1024 * 1024
+)
 
 # OWASP-recommended iteration count for PBKDF2-HMAC-SHA256.
 _KDF_NAME = "pbkdf2-sha256"

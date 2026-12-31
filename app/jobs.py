@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -27,10 +29,20 @@ from chess_storage.packets import (
     encode_to_packet_file,
 )
 
-MAX_JOBS_KEPT = 8
-JOB_TTL_SECONDS = 30 * 60
-MAX_CONCURRENT_JOBS = 2
-MAX_TEXT_PREVIEW_BYTES = 64 * 1024
+def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = int(raw.strip())
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {raw!r}).")
+    return value
+
+
+MAX_JOBS_KEPT = _env_int("CHESS_STORAGE_MAX_JOBS_KEPT", 8)
+JOB_TTL_SECONDS = _env_int("CHESS_STORAGE_JOB_TTL_SECONDS", 30 * 60)
+MAX_CONCURRENT_JOBS = _env_int("CHESS_STORAGE_MAX_CONCURRENT_JOBS", 2)
+MAX_TEXT_PREVIEW_BYTES = _env_int("CHESS_STORAGE_MAX_TEXT_PREVIEW_BYTES", 64 * 1024)
 
 _speed_lock = threading.Lock()
 _cached_speed: dict[str, float | int] | None = None
@@ -163,6 +175,37 @@ class JobManager:
         self._lock = threading.Lock()
         self._jobs: dict[str, JobState] = {}
         self._job_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
+        self._stop_sweeper = threading.Event()
+        self._sweeper_thread: threading.Thread | None = None
+
+    def _start_sweeper_locked(self) -> None:
+        if self._sweeper_thread is not None and self._sweeper_thread.is_alive():
+            return
+        interval = min(30.0, max(1.0, JOB_TTL_SECONDS / 4))
+
+        def _sweep() -> None:
+            while not self._stop_sweeper.wait(timeout=interval):
+                with self._lock:
+                    self._prune_locked()
+
+        self._stop_sweeper.clear()
+        self._sweeper_thread = threading.Thread(
+            target=_sweep, daemon=True, name="job-temp-sweeper"
+        )
+        self._sweeper_thread.start()
+
+    def cleanup_all(self) -> None:
+        self._stop_sweeper.set()
+        with self._lock:
+            for job in self._jobs.values():
+                self._cleanup_dir(job.temp_dir)
+            self._jobs.clear()
+
+    def prune_expired(self) -> int:
+        with self._lock:
+            before = len(self._jobs)
+            self._prune_locked()
+            return before - len(self._jobs)
 
     def _cleanup_dir(self, path: Path) -> None:
         shutil.rmtree(path, ignore_errors=True)
@@ -194,6 +237,7 @@ class JobManager:
         with self._lock:
             self._prune_locked()
             self._jobs[job_id] = job
+            self._start_sweeper_locked()
         return job
 
     def get(self, job_id: str) -> JobState | None:
@@ -230,7 +274,12 @@ class JobManager:
                 while not acquired:
                     if job.cancel_event.is_set():
                         raise JobCancelledError("Job cancelled.")
-                    acquired = self._job_semaphore.acquire(timeout=0.2)
+                    acquired = self._job_semaphore.acquire(blocking=False)
+                    if not acquired:
+                        with self._lock:
+                            if job.status == "queued":
+                                job.message = "Waiting for another job to finish…"
+                        time.sleep(0.2)
 
                 with self._lock:
                     if job.cancel_event.is_set():
@@ -361,7 +410,12 @@ class JobManager:
                 while not acquired:
                     if job.cancel_event.is_set():
                         raise JobCancelledError("Job cancelled.")
-                    acquired = self._job_semaphore.acquire(timeout=0.2)
+                    acquired = self._job_semaphore.acquire(blocking=False)
+                    if not acquired:
+                        with self._lock:
+                            if job.status == "queued":
+                                job.message = "Waiting for another job to finish…"
+                        time.sleep(0.2)
 
                 with self._lock:
                     if job.cancel_event.is_set():
@@ -504,3 +558,4 @@ class JobManager:
 
 
 job_manager = JobManager()
+atexit.register(job_manager.cleanup_all)

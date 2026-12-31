@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: chess-as-storage
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: CHESS_STORAGE_MAX_UPLOAD_BYTES
+        value: "8192"
+      - key: CHESS_STORAGE_MAX_PGN_BYTES
+        value: "524288"
+      - key: CHESS_STORAGE_MAX_DECOMPRESSED_BYTES
+        value: "262144"
+      - key: CHESS_STORAGE_MAX_WORKERS
+        value: "1"
+      - key: CHESS_STORAGE_MAX_CONCURRENT_JOBS
+        value: "1"
+      - key: CHESS_STORAGE_MAX_JOBS_KEPT
+        value: "4"
+      - key: CHESS_STORAGE_JOB_TTL_SECONDS
+        value: "300"
+      - key: CHESS_STORAGE_RATE_LIMIT_ENABLED
+        value: "true"
+      - key: CHESS_STORAGE_RATE_LIMIT_MAX_REQUESTS
+        value: "10"
+      - key: CHESS_STORAGE_RATE_LIMIT_WINDOW_SECONDS
+        value: "60"
+      - key: CHESS_STORAGE_TRUST_PROXY_HEADERS
+        value: "true"
+      - key: CHESS_STORAGE_PUBLIC_SITE
+        value: "true"

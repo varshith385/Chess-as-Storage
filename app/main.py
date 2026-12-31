@@ -5,9 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+from collections import deque
+from contextlib import asynccontextmanager
 import io
 import logging
+import math
+import os
 from pathlib import Path
+import threading
+import time
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -18,6 +24,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.jobs import (
+    MAX_CONCURRENT_JOBS,
     MAX_TEXT_PREVIEW_BYTES,
     detect_previewable_image_type,
     get_speed_estimate,
@@ -26,6 +33,7 @@ from app.jobs import (
 from chess_storage import ChessStorageError
 from chess_storage.codec import read_game_silent
 from chess_storage.envelope import (
+    MAX_DECOMPRESSED_BYTES,
     MAX_PASSWORD_BYTES,
     MIN_PASSWORD_LENGTH,
     DecryptionError,
@@ -43,16 +51,122 @@ from chess_storage.trace import MAX_TRACE_BYTES, trace_codec
 
 logger = logging.getLogger(__name__)
 
-# 3 MB max upload (~16.25x worst-case -> ~51-56 MB PGN).
-MAX_UPLOAD_BYTES = 3 * 1024 * 1024
-# Bounded headroom above worst-case 3 MB PGN for comments/headers added externally.
-MAX_PGN_BYTES = 96 * 1024 * 1024
-# Reject oversized HTTP request bodies before multipart parsing/spooling starts.
-MAX_HTTP_BODY_BYTES = MAX_PGN_BYTES + 256 * 1024
+def _env_int(name: str, default: int, *, min_value: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = int(raw.strip())
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {raw!r}).")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value (got {raw!r}).")
+
+
+# Local defaults: 3 MB upload / 96 MB PGN / 96.25 MB body. Public Render overrides via env.
+MAX_UPLOAD_BYTES = _env_int("CHESS_STORAGE_MAX_UPLOAD_BYTES", 3 * 1024 * 1024)
+MAX_PGN_BYTES = _env_int("CHESS_STORAGE_MAX_PGN_BYTES", 96 * 1024 * 1024)
+MAX_HTTP_BODY_BYTES = _env_int(
+    "CHESS_STORAGE_MAX_HTTP_BODY_BYTES", MAX_PGN_BYTES + 256 * 1024
+)
+RATE_LIMIT_ENABLED = _env_bool("CHESS_STORAGE_RATE_LIMIT_ENABLED", False)
+RATE_LIMIT_MAX_REQUESTS = _env_int("CHESS_STORAGE_RATE_LIMIT_MAX_REQUESTS", 10)
+RATE_LIMIT_WINDOW_SECONDS = _env_int("CHESS_STORAGE_RATE_LIMIT_WINDOW_SECONDS", 60)
+TRUST_PROXY_HEADERS = _env_bool("CHESS_STORAGE_TRUST_PROXY_HEADERS", False)
+PUBLIC_SITE = _env_bool("CHESS_STORAGE_PUBLIC_SITE", False)
+_MAX_RATE_LIMIT_KEYS = 10_000
 _READ_CHUNK_BYTES = 64 * 1024
 
 # Limit concurrent CPU-bound encode/decode tasks so bursts don't starve the server.
-_CPU_SEMAPHORE = asyncio.Semaphore(4)
+_CPU_SEMAPHORE = asyncio.Semaphore(1 if MAX_CONCURRENT_JOBS == 1 else 4)
+
+
+class _SlidingWindowRateLimiter:
+    """Bounded in-memory per-visitor sliding-window rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: int) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def check(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            if len(self._hits) >= _MAX_RATE_LIMIT_KEYS and key not in self._hits:
+                stale = [k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+                for k in stale:
+                    self._hits.pop(k, None)
+                if len(self._hits) >= _MAX_RATE_LIMIT_KEYS:
+                    oldest_key = min(
+                        self._hits.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0
+                    )[0]
+                    self._hits.pop(oldest_key, None)
+
+            dq = self._hits.get(key)
+            if dq is None:
+                dq = deque()
+                self._hits[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self._max_requests:
+                retry_after = max(1, math.ceil(dq[0] + self._window_seconds - now))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+
+_rate_limiter = _SlidingWindowRateLimiter(
+    RATE_LIMIT_MAX_REQUESTS, RATE_LIMIT_WINDOW_SECONDS
+)
+
+
+def _get_client_ip(request: Request) -> str:
+    if TRUST_PROXY_HEADERS:
+        # Render sits behind Cloudflare; prefer edge-guaranteed single-IP headers first.
+        for header in ("true-client-ip", "cf-connecting-ip"):
+            val = request.headers.get(header)
+            if val and val.strip():
+                return val.strip()[:64]
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            first_ip = xff.split(",")[0].strip()
+            if first_ip:
+                return first_ip[:64]
+    if request.client and request.client.host:
+        return request.client.host[:64]
+    return "unknown"
+
+
+def _enforce_rate_limit(request: Request) -> None:
+    if not RATE_LIMIT_ENABLED:
+        return
+    allowed, retry_after = _rate_limiter.check(_get_client_ip(request))
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many requests. Please wait {retry_after} seconds and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        job_manager.cleanup_all()
 
 _SECURITY_HEADERS = {
     "Content-Security-Policy": (
@@ -76,6 +190,7 @@ app = FastAPI(
     title="Chess as Storage",
     version="1.0.0",
     max_body_size=MAX_HTTP_BODY_BYTES,
+    lifespan=_lifespan,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -216,7 +331,11 @@ async def handle_chess_storage_error(
 async def handle_http_error(
     _request: Request, exc: StarletteHTTPException
 ) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc.detail)})
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": str(exc.detail)},
+        headers=exc.headers,
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -288,22 +407,34 @@ def _parse_recovery_per_block(raw_value: object) -> int:
     return level
 
 
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/api/config")
 async def get_config() -> dict[str, object]:
     speed = await run_in_threadpool(get_speed_estimate)
     return {
         "max_upload_bytes": MAX_UPLOAD_BYTES,
         "max_pgn_bytes": MAX_PGN_BYTES,
+        "max_decompressed_bytes": MAX_DECOMPRESSED_BYTES,
         "min_password_length": MIN_PASSWORD_LENGTH,
         "recovery_levels": list(ALLOWED_RECOVERY_LEVELS),
         "rs_bytes_per_game": DEFAULT_RS_TARGET_CHUNK_BYTES,
         "max_trace_bytes": MAX_TRACE_BYTES,
+        "max_concurrent_jobs": MAX_CONCURRENT_JOBS,
+        "public_site": PUBLIC_SITE,
+        "rate_limit_enabled": RATE_LIMIT_ENABLED,
+        "rate_limit_max_requests": RATE_LIMIT_MAX_REQUESTS,
+        "rate_limit_window_seconds": RATE_LIMIT_WINDOW_SECONDS,
         "speed": speed,
     }
 
 
 @app.post("/api/how-it-works")
 async def how_it_works_endpoint(request: Request) -> dict[str, object]:
+    _enforce_rate_limit(request)
     try:
         form = await request.form(max_files=0, max_fields=4, max_part_size=256)
     except StarletteHTTPException as exc:
@@ -331,6 +462,7 @@ async def how_it_works_endpoint(request: Request) -> dict[str, object]:
 
 @app.post("/api/jobs/encode", status_code=202)
 async def start_encode_job(request: Request) -> dict[str, object]:
+    _enforce_rate_limit(request)
     try:
         form = await request.form(
             max_files=2,
@@ -426,6 +558,7 @@ async def start_encode_job(request: Request) -> dict[str, object]:
 
 @app.post("/api/jobs/decode", status_code=202)
 async def start_decode_job(request: Request) -> dict[str, object]:
+    _enforce_rate_limit(request)
     try:
         form = await request.form(
             max_files=2,
@@ -548,6 +681,7 @@ async def preview_job_image(job_id: str) -> FileResponse:
 
 @app.post("/api/encode")
 async def encode_endpoint(request: Request) -> dict[str, object]:
+    _enforce_rate_limit(request)
     # Raise max_part_size check at parse time so huge text fields fail fast with 413.
     try:
         form = await request.form(
@@ -667,6 +801,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
 
 @app.post("/api/decode")
 async def decode_endpoint(request: Request) -> dict[str, object]:
+    _enforce_rate_limit(request)
     # Starlette defaults max_part_size to 1 MB, which is smaller than MAX_PGN_BYTES (2 MB).
     try:
         form = await request.form(

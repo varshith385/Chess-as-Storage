@@ -174,6 +174,21 @@ Tested locally on Python 3.12 with up to 12 worker processes (`incompressible` r
 
 *(Compressible text/logs/JSON are much smaller and faster because `zlib` shrinks them before encoding.)*
 
+## Deploy on Render (Free Tier)
+
+This repository includes [render.yaml](render.yaml) configured for Render's free tier (`0.1 CPU`, `512 MB` RAM):
+
+- **Upload / PGN / decompression limits:** `8 KB` uploads (`CHESS_STORAGE_MAX_UPLOAD_BYTES=8192`), `512 KB` PGN limit, `256 KB` decompressed limit.
+- **Resource bounds:** `CHESS_STORAGE_MAX_WORKERS=1` (no subprocess spawning), `CHESS_STORAGE_MAX_CONCURRENT_JOBS=1`, `CHESS_STORAGE_MAX_JOBS_KEPT=4`, `CHESS_STORAGE_JOB_TTL_SECONDS=300` with automatic background cleanup of temporary files.
+- **Rate limiting:** per-visitor sliding window (`10` requests / `60s`) respecting Render's proxy headers (`True-Client-Ip`, `CF-Connecting-Ip`, `X-Forwarded-For`).
+- **Public banner:** `CHESS_STORAGE_PUBLIC_SITE=true` displays the public size limit and a reminder not to upload private files.
+
+All settings fall back to the larger local defaults (`3 MB` upload, `96 MB` PGN, `32 MB` decompressed, parallel workers, rate limiting off) when those environment variables are unset.
+
+## License
+
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE). This project depends on [`python-chess`](https://github.com/niklasf/python-chess), which is licensed under GPL-3.0+.
+
 ## Honest Limitations
 
 - **Large expansion ratio:** raw binary data expands by roughly **16×** (`~17.5×` with `5` recovery games per block), and even more for tiny inputs due to metadata, SHA-256, and packet headers. Compression only helps compressible data (text, JSON, logs); PNG, JPEG, ZIP, and random binary do not shrink.
