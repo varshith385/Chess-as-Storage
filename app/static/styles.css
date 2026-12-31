@@ -47,7 +47,36 @@ body {
   margin: clamp(1.5rem, 4vw, 3rem) auto 2.5rem;
 }
 
-/* ---------- Cinematic Intro Overlay ---------- */
+/* ---------- Subtle Floating Background Pieces ---------- */
+
+.bg-pieces {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.bg-piece {
+  position: absolute;
+  font-size: clamp(3.2rem, 6vw, 5.4rem);
+  color: var(--accent);
+  opacity: 0.05;
+  user-select: none;
+  will-change: transform;
+  animation: bg-float 28s ease-in-out infinite;
+}
+
+.bp-1 { top: 8%; left: 4%; animation-duration: 32s; }
+.bp-2 { top: 22%; right: 5%; animation-duration: 27s; animation-delay: -5s; color: var(--ink); opacity: 0.04; }
+.bp-3 { top: 52%; left: 2%; animation-duration: 35s; animation-delay: -11s; }
+.bp-4 { top: 72%; right: 7%; animation-duration: 29s; animation-delay: -3s; color: var(--ink); opacity: 0.04; }
+.bp-5 { bottom: 6%; left: 14%; animation-duration: 34s; animation-delay: -14s; }
+.bp-6 { top: 12%; right: 20%; animation-duration: 30s; animation-delay: -8s; opacity: 0.038; }
+.bp-7 { bottom: 18%; right: 22%; animation-duration: 36s; animation-delay: -16s; opacity: 0.035; }
+.bp-8 { top: 40%; left: 16%; animation-duration: 31s; animation-delay: -9s; color: var(--ink); opacity: 0.032; }
+
+/* ---------- Cinematic Intro Overlay (Warm Light Theme) ---------- */
 
 body.intro-active {
   overflow: hidden;
@@ -59,16 +88,16 @@ body.intro-active {
   z-index: 1000;
   display: grid;
   place-items: center;
-  background: #131916;
+  background: var(--bg);
   opacity: 1;
   transform: scale(1);
   will-change: transform, opacity;
-  transition: opacity 680ms var(--ease-out), transform 680ms var(--ease-out);
+  transition: opacity 850ms var(--ease-out), transform 850ms var(--ease-out);
 }
 
 .intro-overlay.is-exiting {
   opacity: 0;
-  transform: scale(1.07);
+  transform: scale(1.045);
   pointer-events: none;
 }
 
@@ -101,20 +130,20 @@ body.intro-active {
 /* ---------- Hero ---------- */
 
 .hero {
-  margin-bottom: 1.65rem;
-  animation: fade-rise 700ms var(--ease-out) both;
+  margin-bottom: 1.75rem;
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
 .page-shell.is-entering .hero {
-  animation: fade-rise 700ms var(--ease-out) both;
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
 .page-shell.is-entering .card {
-  animation: fade-rise 700ms var(--ease-out) 120ms both;
+  animation: fade-rise 1000ms var(--ease-out) 160ms both;
 }
 
 .page-shell.is-entering .footer {
-  animation: fade-rise 700ms var(--ease-out) 240ms both;
+  animation: fade-rise 1000ms var(--ease-out) 300ms both;
 }
 
 .brand {
@@ -148,6 +177,19 @@ h1 {
   font-weight: 700;
   letter-spacing: -0.028em;
   line-height: 1.15;
+  background: linear-gradient(
+    110deg,
+    var(--ink) 0%,
+    var(--ink) 38%,
+    #2c6e49 50%,
+    var(--ink) 62%,
+    var(--ink) 100%
+  );
+  background-size: 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: title-sheen 8s ease-in-out infinite;
 }
 
 .subtitle {
@@ -164,7 +206,13 @@ h1 {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   overflow: hidden;
-  animation: fade-rise 700ms var(--ease-out) 90ms both;
+  transition: box-shadow 380ms var(--ease-out), border-color 380ms var(--ease-out);
+  animation: fade-rise 1000ms var(--ease-out) 120ms both;
+}
+
+.card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 22px 52px rgba(30, 36, 33, 0.1), 0 0 0 1px rgba(44, 110, 73, 0.05);
 }
 
 /* ---------- Sliding Primary Tabs ---------- */
@@ -187,7 +235,7 @@ h1 {
   border-bottom: 3px solid var(--accent);
   box-shadow: 0 2px 10px rgba(30, 36, 33, 0.04);
   transform: translateX(0%);
-  transition: transform 500ms var(--ease-out);
+  transition: transform 800ms var(--ease-out);
   pointer-events: none;
 }
 
@@ -208,7 +256,7 @@ h1 {
   letter-spacing: 0.005em;
   color: var(--ink-muted);
   cursor: pointer;
-  transition: color 360ms var(--ease-out);
+  transition: color 550ms var(--ease-out);
 }
 
 .tab:hover {
@@ -231,11 +279,11 @@ h1 {
 }
 
 .panel.anim-enter-right {
-  animation: slide-from-right 500ms var(--ease-out) both;
+  animation: slide-from-right 800ms var(--ease-out) both;
 }
 
 .panel.anim-enter-left {
-  animation: slide-from-left 500ms var(--ease-out) both;
+  animation: slide-from-left 800ms var(--ease-out) both;
 }
 
 /* ---------- Sliding Mode Switch ---------- */
@@ -262,7 +310,7 @@ h1 {
   background: var(--ink);
   box-shadow: 0 3px 8px rgba(30, 36, 33, 0.18);
   transform: translateX(0%);
-  transition: transform 500ms var(--ease-out);
+  transition: transform 800ms var(--ease-out);
   pointer-events: none;
 }
 
@@ -284,7 +332,7 @@ h1 {
   background: transparent;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 360ms var(--ease-out);
+  transition: color 550ms var(--ease-out);
 }
 
 .pill:hover {
@@ -309,11 +357,11 @@ h1 {
 }
 
 .field-group.anim-swap-right {
-  animation: slide-from-right 500ms var(--ease-out) both;
+  animation: slide-from-right 800ms var(--ease-out) both;
 }
 
 .field-group.anim-swap-left {
-  animation: slide-from-left 500ms var(--ease-out) both;
+  animation: slide-from-left 800ms var(--ease-out) both;
 }
 
 label {
@@ -685,7 +733,7 @@ input[type="text"]:focus {
   border: 1px solid var(--border);
   background: var(--surface-muted);
   box-shadow: var(--shadow-sm);
-  animation: fade-rise 700ms var(--ease-out) both;
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
 .progress-top {
@@ -757,7 +805,7 @@ input[type="text"]:focus {
   transform: translateX(-120%);
   will-change: transform;
   pointer-events: none;
-  animation: progress-sheen-transform 2.4s var(--ease-out) infinite;
+  animation: progress-sheen-transform 4.5s var(--ease-out) infinite;
 }
 
 /* ---------- Alerts ---------- */
@@ -768,7 +816,7 @@ input[type="text"]:focus {
   border-radius: var(--radius-sm);
   font-size: 0.91rem;
   border: 1px solid transparent;
-  animation: fade-rise 700ms var(--ease-out) both;
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
 .alert-error {
@@ -789,7 +837,44 @@ input[type="text"]:focus {
   margin-top: 1.65rem;
   padding-top: 1.4rem;
   border-top: 1px solid var(--border);
-  animation: fade-rise 700ms var(--ease-out) both;
+  animation: fade-rise 1000ms var(--ease-out) both;
+}
+
+.result-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.success-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.22rem 0.62rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(44, 110, 73, 0.24);
+  animation: success-pop 850ms var(--ease-out) both;
+}
+
+.success-badge.is-pulsing::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 2px solid rgba(44, 110, 73, 0.42);
+  pointer-events: none;
+  animation: success-ring 1100ms var(--ease-out) both;
+}
+
+.success-check {
+  font-size: 0.82rem;
+  line-height: 1;
 }
 
 .result-header {
@@ -853,19 +938,19 @@ input[type="text"]:focus {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 0.75rem 0.85rem;
-  transition: transform 220ms var(--ease-out), border-color 180ms var(--ease-out), box-shadow 220ms var(--ease-out);
-  animation: fade-rise 700ms var(--ease-out) both;
+  transition: transform 280ms var(--ease-out), border-color 260ms var(--ease-out), box-shadow 280ms var(--ease-out);
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
-.stat-card:nth-child(2) { animation-delay: 80ms; }
-.stat-card:nth-child(3) { animation-delay: 160ms; }
-.stat-card:nth-child(4) { animation-delay: 240ms; }
-.stat-card:nth-child(5) { animation-delay: 320ms; }
+.stat-card:nth-child(2) { animation-delay: 110ms; }
+.stat-card:nth-child(3) { animation-delay: 220ms; }
+.stat-card:nth-child(4) { animation-delay: 330ms; }
+.stat-card:nth-child(5) { animation-delay: 440ms; }
 
 .stat-card:hover {
-  transform: translateY(-2px);
-  border-color: var(--border-strong);
-  box-shadow: var(--shadow-sm);
+  transform: translateY(-3px);
+  border-color: rgba(44, 110, 73, 0.35);
+  box-shadow: 0 8px 20px rgba(44, 110, 73, 0.09), 0 2px 6px rgba(30, 36, 33, 0.05);
 }
 
 .stat-label {
@@ -895,7 +980,7 @@ input[type="text"]:focus {
 
 .games-section {
   margin-bottom: 1.15rem;
-  animation: fade-rise 700ms var(--ease-out) 120ms both;
+  animation: fade-rise 1000ms var(--ease-out) 180ms both;
 }
 
 .games-header {
@@ -980,7 +1065,7 @@ input[type="text"]:focus {
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--surface-muted);
-  animation: fade-rise 700ms var(--ease-out) 160ms both;
+  animation: fade-rise 1000ms var(--ease-out) 220ms both;
 }
 
 .board-viewer:focus-visible {
@@ -1196,7 +1281,7 @@ input[type="text"]:focus {
   border-radius: var(--radius-sm);
   background:
     repeating-conic-gradient(#ece8df 0% 25%, #f8f5ef 0% 50%) 50% / 16px 16px;
-  animation: fade-rise 700ms var(--ease-out) both;
+  animation: fade-rise 1000ms var(--ease-out) both;
 }
 
 .image-preview-wrap img {
@@ -1343,6 +1428,50 @@ input[type="text"]:focus {
   }
 }
 
+@keyframes bg-float {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(8px, -16px, 0) rotate(4deg);
+  }
+}
+
+@keyframes title-sheen {
+  0%, 55%, 100% {
+    background-position: 100% 0;
+  }
+  25% {
+    background-position: 0% 0;
+  }
+}
+
+@keyframes success-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.84) translateY(4px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.04) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes success-ring {
+  from {
+    opacity: 0.85;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.38);
+  }
+}
+
 /* ---------- Responsive ---------- */
 
 @media (max-width: 680px) {
@@ -1424,5 +1553,14 @@ input[type="text"]:focus {
 
   .progress-sheen-layer {
     display: none;
+  }
+
+  .bg-piece {
+    transform: none !important;
+  }
+
+  h1 {
+    background: none;
+    color: var(--ink);
   }
 }

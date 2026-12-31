@@ -7,6 +7,17 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <div class="bg-pieces" aria-hidden="true">
+    <span class="bg-piece bp-1">♔</span>
+    <span class="bg-piece bp-2">♞</span>
+    <span class="bg-piece bp-3">♖</span>
+    <span class="bg-piece bp-4">♝</span>
+    <span class="bg-piece bp-5">♕</span>
+    <span class="bg-piece bp-6">♟</span>
+    <span class="bg-piece bp-7">♘</span>
+    <span class="bg-piece bp-8">♜</span>
+  </div>
+
   <div id="intro-overlay" class="intro-overlay hidden" role="dialog" aria-label="Chess as Storage intro" aria-modal="true">
     <canvas id="intro-canvas" class="intro-canvas" aria-hidden="true"></canvas>
     <button id="intro-skip" class="btn btn-secondary btn-small intro-skip" type="button">
@@ -156,7 +167,12 @@
 
         <div id="encode-result" class="result hidden">
           <div class="result-header">
-            <h2>Encoded PGN</h2>
+            <div class="result-title-row">
+              <h2>Encoded PGN</h2>
+              <span id="encode-success-badge" class="success-badge hidden" aria-live="polite">
+                <span class="success-check" aria-hidden="true">✓</span> Ready
+              </span>
+            </div>
             <div class="result-actions">
               <button id="copy-pgn" class="btn btn-secondary" type="button">Copy PGN</button>
               <button id="save-chesscom" class="btn btn-secondary" type="button">Save to Chess.com</button>
@@ -321,7 +337,12 @@
 
           <div class="result-header">
             <div>
-              <h2>Decoded Output</h2>
+              <div class="result-title-row">
+                <h2>Decoded Output</h2>
+                <span id="decode-success-badge" class="success-badge hidden" aria-live="polite">
+                  <span class="success-check" aria-hidden="true">✓</span> Verified
+                </span>
+              </div>
               <p id="decode-meta" class="meta-line"></p>
             </div>
             <div class="result-actions">

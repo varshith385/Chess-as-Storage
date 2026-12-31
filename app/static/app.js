@@ -232,36 +232,69 @@
     button.textContent = busy ? busyLabel : label;
   }
 
+  const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  function animateStatValue(el, target, formatter, durationMs = 950) {
+    if (reducedMotionQuery.matches || !Number.isFinite(target) || target <= 0) {
+      el.textContent = formatter(target);
+      return;
+    }
+    const start = performance.now();
+    const tick = (now) => {
+      const p = Math.min(1, (now - start) / durationMs);
+      const eased = 1 - Math.pow(1 - p, 3);
+      el.textContent = formatter(target * eased);
+      if (p < 1) {
+        requestAnimationFrame(tick);
+      } else {
+        el.textContent = formatter(target);
+      }
+    };
+    el.textContent = formatter(0);
+    requestAnimationFrame(tick);
+  }
+
+  function triggerSuccessBadge(id) {
+    const badge = $(id);
+    if (!badge) return;
+    badge.classList.remove("hidden", "is-pulsing");
+    void badge.offsetWidth;
+    badge.classList.add("is-pulsing");
+  }
+
   function renderStats(containerId, stats) {
-    const ratio =
-      stats.expansion_ratio === null || stats.expansion_ratio === undefined
-        ? "—"
-        : `${stats.expansion_ratio}×`;
+    const hasRatio =
+      stats.expansion_ratio !== null && stats.expansion_ratio !== undefined;
 
     const cards = [
       {
         label: "Original size",
-        value: formatBytes(stats.original_size),
+        target: stats.original_size,
+        format: (v) => formatBytes(Math.round(v)),
         sub: `${stats.original_size.toLocaleString()} B`,
       },
       {
         label: "PGN size",
-        value: formatBytes(stats.pgn_size),
+        target: stats.pgn_size,
+        format: (v) => formatBytes(Math.round(v)),
         sub: `${stats.pgn_size.toLocaleString()} B`,
       },
       {
         label: "Expansion",
-        value: ratio,
+        target: hasRatio ? stats.expansion_ratio : null,
+        format: (v) => (v === null ? "—" : `${v.toFixed(2)}×`),
         sub: "PGN ÷ original",
       },
       {
         label: "Moves",
-        value: `${stats.move_count.toLocaleString()}`,
+        target: stats.move_count,
+        format: (v) => Math.round(v).toLocaleString(),
         sub: `plies (${stats.full_moves.toLocaleString()} full)`,
       },
       {
         label: "Games",
-        value: `${stats.game_count.toLocaleString()}`,
+        target: stats.game_count,
+        format: (v) => Math.round(v).toLocaleString(),
         sub: stats.game_count === 1 ? "single game" : "chained games",
       },
     ];
@@ -278,7 +311,11 @@
 
       const value = document.createElement("div");
       value.className = "stat-value";
-      value.textContent = card.value;
+      if (card.target === null) {
+        value.textContent = "—";
+      } else {
+        animateStatValue(value, card.target, card.format);
+      }
 
       const sub = document.createElement("div");
       sub.className = "stat-sub";
@@ -910,6 +947,7 @@
     const submitBtn = $("encode-submit");
     setBusy(submitBtn, true, "Encode to PGN", "Encoding…");
     $("encode-result").classList.add("hidden");
+    $("encode-success-badge")?.classList.add("hidden");
     resetChesscomPanel();
     renderGamesList([]);
     setReplays([], false);
@@ -966,10 +1004,12 @@
           setReplays(data.replays, data.replays_truncated);
           $("encode-pgn-preview").textContent = state.encodedPgnPreview;
           $("encode-result").classList.remove("hidden");
+          triggerSuccessBadge("encode-success-badge");
         },
         (error) => {
           setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
           $("encode-result").classList.add("hidden");
+    $("encode-success-badge")?.classList.add("hidden");
           resetChesscomPanel();
           renderGamesList([]);
           setReplays([], false);
@@ -1001,6 +1041,7 @@
     $("encode-file-label").textContent = "Drop a file here or click to browse";
     $("encode-dropzone").classList.remove("has-file");
     $("encode-result").classList.add("hidden");
+    $("encode-success-badge")?.classList.add("hidden");
     $("many-games-disclaimer").classList.add("hidden");
     $("encode-preview-note").classList.add("hidden");
     $("save-chesscom").classList.remove("hidden");
@@ -1217,6 +1258,7 @@
     const submitBtn = $("decode-submit");
     setBusy(submitBtn, true, "Decode PGN", "Decoding…");
     $("decode-result").classList.add("hidden");
+    $("decode-success-badge")?.classList.add("hidden");
 
     try {
       const response = await fetch("/api/jobs/decode", { method: "POST", body: formData });
@@ -1274,12 +1316,14 @@
           }
 
           $("decode-result").classList.remove("hidden");
+          triggerSuccessBadge("decode-success-badge");
         },
         (error) => {
           setBusy(submitBtn, false, "Decode PGN", "Decoding…");
           state.decodedResult = null;
           clearImagePreview();
           $("decode-result").classList.add("hidden");
+    $("decode-success-badge")?.classList.add("hidden");
           showError("decode-error", error.message);
           if (error.code === "password_required" || error.code === "wrong_password") {
             $("decode-password").classList.add("input-attention");
@@ -1312,6 +1356,7 @@
     $("decode-file-label").textContent = "Drop a .pgn file here or click to browse";
     $("decode-dropzone").classList.remove("has-file");
     $("decode-result").classList.add("hidden");
+    $("decode-success-badge")?.classList.add("hidden");
     clearImagePreview();
     clearError("decode-error");
     state.decodedResult = null;

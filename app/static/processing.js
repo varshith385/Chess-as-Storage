@@ -139,12 +139,12 @@
       const bitChance = 0.14 + progress * 0.42;
 
       for (let i = 0; i < gliderCount; i += 1) {
-        const cycle = 3.2;
+        const cycle = 5.4;
         const u = ((elapsed + i * (cycle / gliderCount)) % cycle) / cycle;
         const x = -22 + u * (width + 44);
         const arc = Math.sin(u * Math.PI);
         const y = height - 14 - arc * (height - 28);
-        const rot = (u - 0.5) * 0.34;
+        const rot = (u - 0.5) * 0.24;
         const fadeEdge = Math.min(1, Math.min(u * 5, (1 - u) * 5));
 
         // Soft fading trail along the arc behind each piece.
@@ -155,9 +155,9 @@
           const tx = -22 + tu * (width + 44);
           const ty = height - 14 - Math.sin(tu * Math.PI) * (height - 28);
           if (prev) {
-            ctx.globalAlpha = (k / trailPts) * 0.38 * fadeEdge;
-            ctx.strokeStyle = "#52b77d";
-            ctx.lineWidth = 2.2 * (k / trailPts) + 0.6;
+            ctx.globalAlpha = (k / trailPts) * 0.32 * fadeEdge;
+            ctx.strokeStyle = "#4da372";
+            ctx.lineWidth = 1.8 * (k / trailPts) + 0.5;
             ctx.beginPath();
             ctx.moveTo(prev.x, prev.y);
             ctx.lineTo(tx, ty);
@@ -167,7 +167,7 @@
         }
 
         // Convert piece trails into rising 0/1 bits more densely as progress grows.
-        if (u > 0.08 && u < 0.92 && Math.random() < bitChance * dt * 26) {
+        if (u > 0.08 && u < 0.92 && Math.random() < bitChance * dt * 15) {
           spawnBit(x - 6, y + 4);
         }
 
