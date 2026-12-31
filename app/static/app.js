@@ -497,7 +497,8 @@
       const flags = [];
       if (data.compressed) flags.push("compressed");
       if (data.encrypted) flags.push("encrypted");
-      const flagText = flags.length ? ` · ${flags.join(" + ")}` : "";
+      if (data.checksum_verified) flags.push("checksum verified ✓");
+      const flagText = flags.length ? ` · ${flags.join(" · ")}` : "";
       $("decode-meta").textContent =
         `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;
 

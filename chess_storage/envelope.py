@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -54,6 +56,8 @@ class EnvelopeData:
     has_envelope: bool
     compressed: bool = False
     encrypted: bool = False
+    checksum_verified: bool = False
+    sha256: str | None = None
     stored_size: int = 0
     envelope_version: int = 0
 
@@ -63,6 +67,7 @@ class WrappedEnvelope:
     bytes_data: bytes
     compressed: bool
     encrypted: bool
+    sha256: str
     stored_size: int
 
 
@@ -167,6 +172,8 @@ def wrap_payload_with_info(
         or "application/octet-stream"
     )
 
+    checksum = hashlib.sha256(data).hexdigest()
+
     # Always compress BEFORE encrypting, because ciphertext is incompressible.
     candidate = zlib.compress(data, level=9)
     if len(candidate) < len(data):
@@ -182,6 +189,7 @@ def wrap_payload_with_info(
             "filename": safe_name,
             "content_type": safe_type,
             "compressed": compressed,
+            "sha256": checksum,
         },
         body,
     )
@@ -191,6 +199,7 @@ def wrap_payload_with_info(
             bytes_data=inner_envelope,
             compressed=compressed,
             encrypted=False,
+            sha256=checksum,
             stored_size=len(body),
         )
 
@@ -222,6 +231,7 @@ def wrap_payload_with_info(
         bytes_data=outer_envelope,
         compressed=compressed,
         encrypted=True,
+        sha256=checksum,
         stored_size=len(ciphertext),
     )
 
@@ -300,6 +310,54 @@ def _decrypt_outer_envelope(
         ) from exc
 
 
+def _verify_checksum(meta: dict[str, object], payload: bytes) -> tuple[bool, str | None]:
+    expected = meta.get("sha256")
+    if expected is None:
+        return False, None
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise CorruptedPGNError("Invalid SHA-256 checksum format in PGN metadata.")
+    actual = hashlib.sha256(payload).hexdigest()
+    if not hmac.compare_digest(actual, expected.lower()):
+        raise CorruptedPGNError(
+            "Checksum mismatch: the decoded data was changed or corrupted."
+        )
+    return True, actual
+
+
+def _unwrap_inner_v2(
+    meta: dict[str, object], body: bytes, *, encrypted: bool, stored_size: int
+) -> EnvelopeData:
+    if (
+        meta.get("kind") not in ("text", "file")
+        or not isinstance(meta.get("filename"), str)
+        or not isinstance(meta.get("content_type"), str)
+    ):
+        raise CorruptedPGNError("Envelope metadata is invalid.")
+
+    compressed = meta.get("compressed", False)
+    if not isinstance(compressed, bool):
+        raise CorruptedPGNError("Invalid compression flag in envelope metadata.")
+
+    payload = _decompress_safely(body) if compressed else body
+    checksum_verified, sha256 = _verify_checksum(meta, payload)
+
+    kind = str(meta["kind"])
+    default_name = "message.txt" if kind == "text" else "file.bin"
+    return EnvelopeData(
+        kind=kind,
+        filename=sanitize_filename(str(meta["filename"]), default=default_name),
+        content_type=str(meta["content_type"]) or "application/octet-stream",
+        data=payload,
+        has_envelope=True,
+        compressed=compressed,
+        encrypted=encrypted,
+        checksum_verified=checksum_verified,
+        sha256=sha256,
+        stored_size=stored_size,
+        envelope_version=2,
+    )
+
+
 def unwrap_payload(
     decoded_bytes: bytes, *, password: str | None = None
 ) -> EnvelopeData:
@@ -313,29 +371,8 @@ def unwrap_payload(
             if inner is None:
                 raise CorruptedPGNError("Decrypted data does not contain a valid envelope.")
             inner_meta, _, inner_body = inner
-            if (
-                inner_meta.get("kind") not in ("text", "file")
-                or not isinstance(inner_meta.get("filename"), str)
-                or not isinstance(inner_meta.get("content_type"), str)
-            ):
-                raise CorruptedPGNError("Decrypted envelope metadata is invalid.")
-
-            compressed = inner_meta.get("compressed", False)
-            if not isinstance(compressed, bool):
-                raise CorruptedPGNError("Invalid compression flag in envelope metadata.")
-            payload = _decompress_safely(inner_body) if compressed else inner_body
-            kind = str(inner_meta["kind"])
-            default_name = "message.txt" if kind == "text" else "file.bin"
-            return EnvelopeData(
-                kind=kind,
-                filename=sanitize_filename(str(inner_meta["filename"]), default=default_name),
-                content_type=str(inner_meta["content_type"]) or "application/octet-stream",
-                data=payload,
-                has_envelope=True,
-                compressed=compressed,
-                encrypted=True,
-                stored_size=len(body),
-                envelope_version=2,
+            return _unwrap_inner_v2(
+                inner_meta, inner_body, encrypted=True, stored_size=len(body)
             )
 
         if (
@@ -343,23 +380,7 @@ def unwrap_payload(
             and isinstance(meta.get("filename"), str)
             and isinstance(meta.get("content_type"), str)
         ):
-            compressed = meta.get("compressed", False)
-            if not isinstance(compressed, bool):
-                raise CorruptedPGNError("Invalid compression flag in envelope metadata.")
-            payload = _decompress_safely(body) if compressed else body
-            kind = str(meta["kind"])
-            default_name = "message.txt" if kind == "text" else "file.bin"
-            return EnvelopeData(
-                kind=kind,
-                filename=sanitize_filename(str(meta["filename"]), default=default_name),
-                content_type=str(meta["content_type"]) or "application/octet-stream",
-                data=payload,
-                has_envelope=True,
-                compressed=compressed,
-                encrypted=False,
-                stored_size=len(body),
-                envelope_version=2,
-            )
+            return _unwrap_inner_v2(meta, body, encrypted=False, stored_size=len(body))
 
     parsed_v1 = _parse_raw_envelope(decoded_bytes, LEGACY_ENVELOPE_MAGIC)
     if parsed_v1 is not None:

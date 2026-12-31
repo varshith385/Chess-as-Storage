@@ -427,4 +427,30 @@ def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
     assert res.json()["error_code"] == "wrong_password"
 
 
+def test_checksum_verified_and_detects_tampering() -> None:
+    import hashlib
+    from chess_storage import decode_pgn
+
+    payload = b"Integrity matters!"
+    enc = client.post("/api/encode", data={"mode": "text", "text": payload.decode()})
+    assert enc.status_code == 200
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    assert enc.json()["sha256"] == expected_sha
+
+    dec = client.post("/api/decode", data={"pgn_text": enc.json()["pgn"]})
+    assert dec.status_code == 200
+    assert dec.json()["checksum_verified"] is True
+    assert dec.json()["sha256"] == expected_sha
+
+    # Flip one byte inside the decoded CHS2 payload while keeping syntax/lengths valid.
+    raw = bytearray(decode_pgn(enc.json()["pgn"]))
+    raw[-1] ^= 0x01
+    tampered_pgn = encode_bytes(bytes(raw))
+
+    bad = client.post("/api/decode", data={"pgn_text": tampered_pgn})
+    assert bad.status_code == 400
+    assert "checksum mismatch" in bad.json()["detail"].lower()
+
+
+
 

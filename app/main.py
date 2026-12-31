@@ -228,6 +228,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         "kind": mode,
         "compressed": wrapped.compressed,
         "encrypted": wrapped.encrypted,
+        "sha256": wrapped.sha256,
         "stored_size": wrapped.stored_size,
         "stats": stats.to_dict(),
     }
@@ -310,6 +311,8 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         "has_envelope": envelope.has_envelope,
         "compressed": envelope.compressed,
         "encrypted": envelope.encrypted,
+        "checksum_verified": envelope.checksum_verified,
+        "sha256": envelope.sha256,
         "stored_size": envelope.stored_size,
         "envelope_version": envelope.envelope_version,
         "is_image": is_image,
