@@ -523,6 +523,26 @@ def test_legacy_continuous_multi_game_pgn_still_decodes() -> None:
     assert base64.b64decode(dec.json()["data_base64"]) == payload
 
 
+def test_encode_returns_board_viewer_replays() -> None:
+    enc = client.post("/api/encode", data={"mode": "text", "text": "hello world!"})
+    assert enc.status_code == 200
+    j = enc.json()
+    assert j["replays_truncated"] is False
+    assert len(j["replays"]) == j["stats"]["game_count"]
+
+    first_game = j["replays"][0]
+    assert first_game["game_number"] == 1
+    assert first_game["initial_fen"] == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+    assert sum(len(g["moves"]) for g in j["replays"]) == j["stats"]["move_count"]
+    assert all({"san", "uci", "fen"} == set(m.keys()) for m in first_game["moves"])
+
+    html = client.get("/").text
+    assert 'id="board-viewer"' in html
+    assert 'id="viewer-board"' in html
+    assert 'id="viewer-play"' in html
+
+
+
 
 
 

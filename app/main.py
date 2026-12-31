@@ -69,13 +69,43 @@ def _detect_previewable_image_type(data: bytes) -> str | None:
     return None
 
 
-def _split_pgn_games(pgn_text: str) -> list[str]:
-    """Return each standalone game in order so multi-game outputs can be copied individually."""
+MAX_REPLAY_GAMES = 20
+
+
+def _extract_game_replays(
+    pgn_text: str, max_games: int = MAX_REPLAY_GAMES
+) -> tuple[list[dict[str, object]], bool]:
+    """Build compact board-viewer replay data (piece-placement FEN per ply)."""
     stream = io.StringIO(pgn_text)
-    games: list[str] = []
+    replays: list[dict[str, object]] = []
+    truncated = False
+    game_number = 0
+
     while (game := chess.pgn.read_game(stream)) is not None:
-        games.append(str(game))
-    return games
+        game_number += 1
+        if game_number > max_games:
+            truncated = True
+            break
+
+        board = game.board()
+        initial_fen = board.board_fen()
+        moves: list[dict[str, str]] = []
+        for move in game.mainline_moves():
+            san = board.san(move)
+            uci = move.uci()
+            board.push(move)
+            moves.append({"san": san, "uci": uci, "fen": board.board_fen()})
+
+        replays.append(
+            {
+                "game_number": game_number,
+                "result": game.headers.get("Result", "*"),
+                "initial_fen": initial_fen,
+                "moves": moves,
+            }
+        )
+
+    return replays, truncated
 
 
 @app.exception_handler(PasswordRequiredError)
@@ -220,6 +250,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         encode_to_packet_pgn, wrapped.bytes_data
     )
     stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
+    replays, replays_truncated = await run_in_threadpool(_extract_game_replays, pgn)
 
     return {
         "pgn": pgn,
@@ -233,6 +264,8 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         "encrypted": wrapped.encrypted,
         "sha256": wrapped.sha256,
         "stored_size": wrapped.stored_size,
+        "replays": replays,
+        "replays_truncated": replays_truncated,
         "stats": stats.to_dict(),
     }
 

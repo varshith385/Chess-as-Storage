@@ -116,9 +116,49 @@
           <div id="encode-games-section" class="games-section hidden">
             <div class="games-header">
               <h3 id="encode-games-title">Games</h3>
-              <span class="hint">Copy and save in order. Paste them back together with a blank line between games to decode.</span>
+              <span class="hint">Copy and save in order. Any order works when decoding back.</span>
             </div>
             <div id="encode-games-list" class="games-list"></div>
+          </div>
+
+          <div id="board-viewer" class="board-viewer hidden" tabindex="0" aria-label="Chess board replay viewer">
+            <div class="viewer-header">
+              <div class="viewer-title-group">
+                <h3>Board Viewer</h3>
+                <span id="viewer-status" class="hint">Start position</span>
+              </div>
+              <div class="viewer-selectors">
+                <select id="viewer-game-select" class="viewer-select hidden" aria-label="Select game"></select>
+                <span id="viewer-truncated-note" class="hint hidden"></span>
+              </div>
+            </div>
+
+            <div class="viewer-layout">
+              <div class="viewer-board-col">
+                <div id="viewer-board" class="chess-board" role="grid" aria-label="Chess board"></div>
+
+                <div class="viewer-controls">
+                  <button id="viewer-start" class="btn btn-secondary btn-small" type="button" title="First position (Home)">⏮</button>
+                  <button id="viewer-prev" class="btn btn-secondary btn-small" type="button" title="Previous move (Left arrow)">◀</button>
+                  <button id="viewer-play" class="btn btn-primary btn-small viewer-play-btn" type="button" title="Play / Pause (Space)">▶ Play</button>
+                  <button id="viewer-next" class="btn btn-secondary btn-small" type="button" title="Next move (Right arrow)">▶</button>
+                  <button id="viewer-end" class="btn btn-secondary btn-small" type="button" title="Last position (End)">⏭</button>
+                  <select id="viewer-speed" class="viewer-select viewer-speed" aria-label="Playback speed">
+                    <option value="1200">0.5×</option>
+                    <option value="700" selected>1×</option>
+                    <option value="350">2×</option>
+                    <option value="150">4×</option>
+                  </select>
+                </div>
+
+                <input id="viewer-slider" class="viewer-slider" type="range" min="0" max="0" value="0" aria-label="Move position" />
+              </div>
+
+              <div class="viewer-moves-col">
+                <div class="viewer-moves-title">Moves</div>
+                <div id="viewer-moves" class="viewer-moves-list"></div>
+              </div>
+            </div>
           </div>
 
           <pre id="encode-pgn-preview" class="code-box" tabindex="0"></pre>

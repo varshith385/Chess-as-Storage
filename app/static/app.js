@@ -10,7 +10,57 @@
     encodedPgnFilename: "message.pgn",
     decodedResult: null,
     imagePreviewUrl: null,
+    replays: [],
+    viewerGameIndex: 0,
+    viewerPly: 0,
+    viewerTimer: null,
   };
+
+  // Minimal self-contained SVG chess pieces (standard silhouettes, no external assets).
+  const PIECE_SVGS = (() => {
+    const white = { fill: "#fffdf7", stroke: "#1f2622", detail: "#1f2622" };
+    const black = { fill: "#232a26", stroke: "#101412", detail: "#e9efe9" };
+    const templates = {
+      P: (c) =>
+        `<circle cx="22.5" cy="14" r="5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>` +
+        `<path d="M16 25c0-4 13-4 13 0l2 9H14l2-9z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<rect x="11" y="34" width="23" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>`,
+      R: (c) =>
+        `<path d="M11 10h4v4h5v-4h5v4h5v-4h4v8H11v-8z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<path d="M14 18h17l2 16H12l2-16z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<rect x="10" y="34" width="25" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>`,
+      N: (c) =>
+        `<path d="M13 34c0-9 2-15 8-19l-2-5 5 2 3-3 3 5c3 4 4 9 3 14l-5 1-3-5c-3 2-3 5-2 10H13z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<circle cx="24" cy="16" r="1.4" fill="${c.detail}"/>` +
+        `<rect x="10" y="34" width="25" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>`,
+      B: (c) =>
+        `<circle cx="22.5" cy="9" r="2.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.8"/>` +
+        `<path d="M22.5 11.5c5 4 7.5 8.5 7.5 12.5 0 4-3 7-7.5 7S15 28 15 24c0-4 2.5-8.5 7.5-12.5z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>` +
+        `<path d="M19 21h7M22.5 17.5v7" stroke="${c.detail}" stroke-width="2" stroke-linecap="round"/>` +
+        `<rect x="11" y="34" width="23" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>` +
+        `<path d="M14 31h17l1 3H13l1-3z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.8"/>`,
+      Q: (c) =>
+        `<path d="M9 14l5 12 4-15 4.5 13L27 11l4 15 5-12-3 19H12L9 14z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<circle cx="9" cy="13" r="2" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.5"/>` +
+        `<circle cx="18" cy="10" r="2" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.5"/>` +
+        `<circle cx="27" cy="10" r="2" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.5"/>` +
+        `<circle cx="36" cy="13" r="2" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.5"/>` +
+        `<rect x="11" y="34" width="23" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>`,
+      K: (c) =>
+        `<path d="M22.5 6v8M18.5 10h8" stroke="${c.stroke}" stroke-width="2.5" stroke-linecap="round"/>` +
+        `<path d="M15 19c0-4 7.5-6 7.5-2 0-4 7.5-2 7.5 2 0 4-3 7-3 11H18c0-4-3-7-3-11z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2" stroke-linejoin="round"/>` +
+        `<rect x="11" y="34" width="23" height="4" rx="1.5" fill="${c.fill}" stroke="${c.stroke}" stroke-width="2"/>` +
+        `<path d="M14 30h17l1 4H13l1-4z" fill="${c.fill}" stroke="${c.stroke}" stroke-width="1.8"/>`,
+    };
+    const out = {};
+    for (const [piece, draw] of Object.entries(templates)) {
+      out[piece] = `<svg class="board-piece" viewBox="0 0 45 45" aria-hidden="true">${draw(white)}</svg>`;
+      out[piece.toLowerCase()] = `<svg class="board-piece" viewBox="0 0 45 45" aria-hidden="true">${draw(black)}</svg>`;
+    }
+    return out;
+  })();
+
+  const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"];
 
   const $ = (id) => document.getElementById(id);
 
@@ -266,6 +316,211 @@
     $("chesscom-steps-note").textContent = "";
   }
 
+  function stopViewerPlayback() {
+    if (state.viewerTimer !== null) {
+      clearInterval(state.viewerTimer);
+      state.viewerTimer = null;
+    }
+    const playBtn = $("viewer-play");
+    if (playBtn) playBtn.textContent = "▶ Play";
+  }
+
+  function parseBoardPlacement(boardFen) {
+    const squares = {};
+    const ranks = boardFen.split("/");
+    for (let r = 0; r < 8; r += 1) {
+      const rankNumber = 8 - r;
+      let fileIdx = 0;
+      for (const ch of ranks[r] || "") {
+        if (ch >= "1" && ch <= "8") {
+          fileIdx += Number(ch);
+        } else {
+          squares[`${FILES[fileIdx]}${rankNumber}`] = ch;
+          fileIdx += 1;
+        }
+      }
+    }
+    return squares;
+  }
+
+  function renderViewerBoard() {
+    const replay = state.replays[state.viewerGameIndex];
+    if (!replay) return;
+
+    const ply = state.viewerPly;
+    const isStart = ply === 0;
+    const moveObj = isStart ? null : replay.moves[ply - 1];
+    const fen = isStart ? replay.initial_fen : moveObj.fen;
+    const pieces = parseBoardPlacement(fen);
+    const fromSq = moveObj ? moveObj.uci.slice(0, 2) : null;
+    const toSq = moveObj ? moveObj.uci.slice(2, 4) : null;
+
+    const boardEl = $("viewer-board");
+    boardEl.innerHTML = "";
+
+    for (let r = 0; r < 8; r += 1) {
+      const rank = 8 - r;
+      for (let f = 0; f < 8; f += 1) {
+        const file = FILES[f];
+        const sq = `${file}${rank}`;
+        const cell = document.createElement("div");
+        const isLight = (r + f) % 2 === 0;
+        cell.className = `board-square ${isLight ? "light" : "dark"}`;
+        if (sq === fromSq || sq === toSq) {
+          cell.classList.add("highlight");
+        }
+        cell.setAttribute("role", "gridcell");
+
+        if (f === 0) {
+          const rankLabel = document.createElement("span");
+          rankLabel.className = "board-coord board-coord-rank";
+          rankLabel.textContent = String(rank);
+          cell.append(rankLabel);
+        }
+        if (r === 7) {
+          const fileLabel = document.createElement("span");
+          fileLabel.className = "board-coord board-coord-file";
+          fileLabel.textContent = file;
+          cell.append(fileLabel);
+        }
+
+        const piece = pieces[sq];
+        if (piece && PIECE_SVGS[piece]) {
+          cell.insertAdjacentHTML("beforeend", PIECE_SVGS[piece]);
+        }
+
+        boardEl.append(cell);
+      }
+    }
+
+    const totalPlies = replay.moves.length;
+    const status = $("viewer-status");
+    if (isStart) {
+      status.textContent = `Start position · ${totalPlies} plies`;
+    } else {
+      const moveNum = Math.ceil(ply / 2);
+      const dots = ply % 2 === 1 ? "." : "...";
+      status.textContent = `Ply ${ply}/${totalPlies} · ${moveNum}${dots} ${moveObj.san}`;
+    }
+
+    const slider = $("viewer-slider");
+    slider.max = String(totalPlies);
+    slider.value = String(ply);
+
+    $("viewer-start").disabled = ply <= 0;
+    $("viewer-prev").disabled = ply <= 0;
+    $("viewer-next").disabled = ply >= totalPlies;
+    $("viewer-end").disabled = ply >= totalPlies;
+
+    const moveButtons = $("viewer-moves").querySelectorAll(".viewer-move-btn");
+    moveButtons.forEach((btn) => {
+      const isActive = Number(btn.dataset.ply) === ply;
+      btn.classList.toggle("active", isActive);
+      if (isActive) {
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function renderViewerMoves() {
+    const replay = state.replays[state.viewerGameIndex];
+    const container = $("viewer-moves");
+    container.innerHTML = "";
+    if (!replay) return;
+
+    for (let i = 0; i < replay.moves.length; i += 2) {
+      const numEl = document.createElement("div");
+      numEl.className = "viewer-move-num";
+      numEl.textContent = `${i / 2 + 1}.`;
+      container.append(numEl);
+
+      for (let side = 0; side < 2; side += 1) {
+        const moveIdx = i + side;
+        if (moveIdx < replay.moves.length) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "viewer-move-btn";
+          btn.dataset.ply = String(moveIdx + 1);
+          btn.textContent = replay.moves[moveIdx].san;
+          btn.addEventListener("click", () => {
+            stopViewerPlayback();
+            state.viewerPly = moveIdx + 1;
+            renderViewerBoard();
+          });
+          container.append(btn);
+        } else {
+          container.append(document.createElement("div"));
+        }
+      }
+    }
+  }
+
+  function setReplays(replays, truncated) {
+    stopViewerPlayback();
+    state.replays = Array.isArray(replays) ? replays : [];
+    state.viewerGameIndex = 0;
+    state.viewerPly = 0;
+
+    const viewer = $("board-viewer");
+    if (state.replays.length === 0) {
+      viewer.classList.add("hidden");
+      return;
+    }
+
+    const select = $("viewer-game-select");
+    select.innerHTML = "";
+    if (state.replays.length > 1) {
+      state.replays.forEach((replay, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `Game ${replay.game_number} (${replay.moves.length} plies)`;
+        select.append(opt);
+      });
+      select.classList.remove("hidden");
+    } else {
+      select.classList.add("hidden");
+    }
+
+    const truncatedNote = $("viewer-truncated-note");
+    if (truncated) {
+      truncatedNote.textContent = `Showing first ${state.replays.length} games`;
+      truncatedNote.classList.remove("hidden");
+    } else {
+      truncatedNote.textContent = "";
+      truncatedNote.classList.add("hidden");
+    }
+
+    renderViewerMoves();
+    renderViewerBoard();
+    viewer.classList.remove("hidden");
+  }
+
+  function toggleViewerPlayback() {
+    if (state.viewerTimer !== null) {
+      stopViewerPlayback();
+      return;
+    }
+    const replay = state.replays[state.viewerGameIndex];
+    if (!replay || replay.moves.length === 0) return;
+
+    if (state.viewerPly >= replay.moves.length) {
+      state.viewerPly = 0;
+      renderViewerBoard();
+    }
+
+    const speedMs = Number($("viewer-speed").value) || 700;
+    $("viewer-play").textContent = "⏸ Pause";
+    state.viewerTimer = setInterval(() => {
+      const current = state.replays[state.viewerGameIndex];
+      if (!current || state.viewerPly >= current.moves.length) {
+        stopViewerPlayback();
+        return;
+      }
+      state.viewerPly += 1;
+      renderViewerBoard();
+    }, speedMs);
+  }
+
   async function copyText(button, text, idleLabel) {
     try {
       await navigator.clipboard.writeText(text);
@@ -368,12 +623,14 @@
       resetChesscomPanel();
       renderStats("encode-stats", data.stats);
       renderGamesList(state.encodedGames);
+      setReplays(data.replays, data.replays_truncated);
       $("encode-pgn-preview").textContent = data.pgn;
       $("encode-result").classList.remove("hidden");
     } catch (error) {
       $("encode-result").classList.add("hidden");
       resetChesscomPanel();
       renderGamesList([]);
+      setReplays([], false);
       showError("encode-error", error.message);
     } finally {
       setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
@@ -388,10 +645,91 @@
     $("encode-result").classList.add("hidden");
     resetChesscomPanel();
     renderGamesList([]);
+    setReplays([], false);
     clearError("encode-error");
     state.encodedPgn = "";
     state.encodedGames = [];
     state.copiedGames = new Set();
+  });
+
+  $("viewer-game-select").addEventListener("change", (event) => {
+    stopViewerPlayback();
+    state.viewerGameIndex = Number(event.target.value) || 0;
+    state.viewerPly = 0;
+    renderViewerMoves();
+    renderViewerBoard();
+  });
+
+  $("viewer-start").addEventListener("click", () => {
+    stopViewerPlayback();
+    state.viewerPly = 0;
+    renderViewerBoard();
+  });
+
+  $("viewer-prev").addEventListener("click", () => {
+    stopViewerPlayback();
+    state.viewerPly = Math.max(0, state.viewerPly - 1);
+    renderViewerBoard();
+  });
+
+  $("viewer-next").addEventListener("click", () => {
+    const replay = state.replays[state.viewerGameIndex];
+    if (!replay) return;
+    stopViewerPlayback();
+    state.viewerPly = Math.min(replay.moves.length, state.viewerPly + 1);
+    renderViewerBoard();
+  });
+
+  $("viewer-end").addEventListener("click", () => {
+    const replay = state.replays[state.viewerGameIndex];
+    if (!replay) return;
+    stopViewerPlayback();
+    state.viewerPly = replay.moves.length;
+    renderViewerBoard();
+  });
+
+  $("viewer-play").addEventListener("click", toggleViewerPlayback);
+
+  $("viewer-speed").addEventListener("change", () => {
+    if (state.viewerTimer !== null) {
+      stopViewerPlayback();
+      toggleViewerPlayback();
+    }
+  });
+
+  $("viewer-slider").addEventListener("input", (event) => {
+    stopViewerPlayback();
+    state.viewerPly = Number(event.target.value) || 0;
+    renderViewerBoard();
+  });
+
+  $("board-viewer").addEventListener("keydown", (event) => {
+    const replay = state.replays[state.viewerGameIndex];
+    if (!replay) return;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      stopViewerPlayback();
+      state.viewerPly = Math.max(0, state.viewerPly - 1);
+      renderViewerBoard();
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      stopViewerPlayback();
+      state.viewerPly = Math.min(replay.moves.length, state.viewerPly + 1);
+      renderViewerBoard();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      stopViewerPlayback();
+      state.viewerPly = 0;
+      renderViewerBoard();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      stopViewerPlayback();
+      state.viewerPly = replay.moves.length;
+      renderViewerBoard();
+    } else if (event.key === " ") {
+      event.preventDefault();
+      toggleViewerPlayback();
+    }
   });
 
   $("copy-pgn").addEventListener("click", () => {

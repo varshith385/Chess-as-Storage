@@ -503,6 +503,226 @@ input[type="password"] {
   box-shadow: 0 4px 12px rgba(30, 36, 33, 0.12);
 }
 
+.board-viewer {
+  margin-bottom: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+
+.board-viewer:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(44, 110, 73, 0.14);
+}
+
+.viewer-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.85rem;
+}
+
+.viewer-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.viewer-title-group h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.viewer-selectors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.viewer-select {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.32rem 0.55rem;
+  font: inherit;
+  font-size: 0.84rem;
+  background: #fff;
+  color: var(--ink);
+}
+
+.viewer-layout {
+  display: grid;
+  grid-template-columns: minmax(240px, 352px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.viewer-board-col {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.chess-board {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  grid-template-rows: repeat(8, 1fr);
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border: 2px solid #2b3530;
+  border-radius: 6px;
+  overflow: hidden;
+  user-select: none;
+  box-shadow: 0 6px 18px rgba(30, 36, 33, 0.12);
+}
+
+.board-square {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+}
+
+.board-square.light {
+  background: #f0e9db;
+}
+
+.board-square.dark {
+  background: #4d7c5f;
+}
+
+.board-square.light.highlight {
+  background: #e6d884;
+}
+
+.board-square.dark.highlight {
+  background: #87a855;
+}
+
+.board-piece {
+  width: 84%;
+  height: 84%;
+  display: block;
+  pointer-events: none;
+}
+
+.board-coord {
+  position: absolute;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+  opacity: 0.78;
+}
+
+.board-square.light .board-coord {
+  color: #3a6049;
+}
+
+.board-square.dark .board-coord {
+  color: #f0e9db;
+}
+
+.board-coord-rank {
+  top: 2px;
+  left: 3px;
+}
+
+.board-coord-file {
+  bottom: 2px;
+  right: 3px;
+}
+
+.viewer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.viewer-play-btn {
+  flex: 1 1 auto;
+  min-width: 86px;
+}
+
+.viewer-speed {
+  padding: 0.34rem 0.45rem;
+}
+
+.viewer-slider {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.viewer-moves-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.viewer-moves-title {
+  padding: 0.45rem 0.75rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+}
+
+.viewer-moves-list {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr;
+  gap: 0.15rem 0.3rem;
+  align-items: center;
+  padding: 0.45rem 0.55rem;
+  max-height: 318px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+
+.viewer-move-num {
+  color: var(--ink-muted);
+  text-align: right;
+  padding-right: 0.25rem;
+  font-size: 0.78rem;
+}
+
+.viewer-move-btn {
+  appearance: none;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  padding: 0.22rem 0.4rem;
+  cursor: pointer;
+}
+
+.viewer-move-btn:hover {
+  background: var(--accent-soft);
+}
+
+.viewer-move-btn.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+
 .code-box {
   margin: 0;
   max-height: 320px;
@@ -527,6 +747,16 @@ input[type="password"] {
 
 .hidden {
   display: none !important;
+}
+
+@media (max-width: 680px) {
+  .viewer-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .viewer-moves-list {
+    max-height: 180px;
+  }
 }
 
 @media (max-width: 600px) {
