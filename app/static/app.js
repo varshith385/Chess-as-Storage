@@ -19,6 +19,7 @@
     maxUploadBytes: 3 * 1024 * 1024,
     maxPgnBytes: 96 * 1024 * 1024,
     minPasswordLength: 8,
+    rsBytesPerGame: 119,
     speed: {
       bytes_per_game: 128,
       encode_games_per_sec: 30,
@@ -35,6 +36,7 @@
     encodedPgnTruncated: false,
     encodedDownloadUrl: null,
     encodedGames: [],
+    encodedGameLabels: [],
     copiedGames: new Set(),
     encodedPgnFilename: "message.pgn",
     selectedFile: null,
@@ -188,12 +190,24 @@
     }
     const sp = state.speed;
     const approxEnvBytes = byteLen + 180;
-    const games = Math.max(1, Math.ceil(approxEnvBytes / (sp.bytes_per_game || 128)));
+    const recovery = Number($("encode-recovery")?.value || 0);
+    let games;
+    if (recovery > 0) {
+      const chunkBytes = state.rsBytesPerGame || 119;
+      const maxData = 255 - recovery;
+      const maxBlockBytes = maxData * chunkBytes;
+      const blocks = Math.max(1, Math.ceil(approxEnvBytes / maxBlockBytes));
+      const dataGames = Math.max(1, Math.ceil(approxEnvBytes / chunkBytes));
+      games = dataGames + blocks * recovery;
+    } else {
+      games = Math.max(1, Math.ceil(approxEnvBytes / (sp.bytes_per_game || 128)));
+    }
     const isParallel = games >= (sp.parallel_threshold_games || 24);
     const rate = isParallel ? sp.encode_games_per_sec_parallel : sp.encode_games_per_sec;
     const overhead = (isParallel ? 5 : 0) + ($("encode-password").value ? 0.5 : 0);
     const seconds = overhead + games / Math.max(1, rate);
-    el.textContent = `Estimated: ~${games.toLocaleString()} ${games === 1 ? "game" : "games"} · ${formatDuration(seconds)}`;
+    const recSuffix = recovery > 0 ? ` (incl. recovery)` : "";
+    el.textContent = `Estimated: ~${games.toLocaleString()} ${games === 1 ? "game" : "games"}${recSuffix} · ${formatDuration(seconds)}`;
     el.classList.remove("hidden");
   }
 
@@ -701,7 +715,7 @@
     return moves.length > 48 ? `${moves.slice(0, 48)}…` : moves;
   }
 
-  function renderGamesList(games) {
+  function renderGamesList(games, gameLabels = []) {
     const section = $("encode-games-section");
     const list = $("encode-games-list");
     list.innerHTML = "";
@@ -714,6 +728,7 @@
     $("encode-games-title").textContent = `Games (${games.length})`;
     games.forEach((gamePgn, index) => {
       const gameNumber = index + 1;
+      const isRecovery = gameLabels[index] === "recovery";
       const row = document.createElement("div");
       row.className = "game-row";
 
@@ -721,8 +736,8 @@
       info.className = "game-row-info";
 
       const badge = document.createElement("span");
-      badge.className = "game-row-badge";
-      badge.textContent = `Game ${gameNumber}`;
+      badge.className = isRecovery ? "game-row-badge is-recovery" : "game-row-badge";
+      badge.textContent = isRecovery ? `Game ${gameNumber} · Recovery` : `Game ${gameNumber}`;
 
       const snippet = document.createElement("span");
       snippet.className = "game-row-snippet";
@@ -996,6 +1011,9 @@
       if (typeof cfg.min_password_length === "number") {
         state.minPasswordLength = cfg.min_password_length;
       }
+      if (typeof cfg.rs_bytes_per_game === "number") {
+        state.rsBytesPerGame = cfg.rs_bytes_per_game;
+      }
       if (cfg.speed) {
         state.speed = cfg.speed;
       }
@@ -1111,6 +1129,7 @@
 
     const formData = new FormData();
     formData.append("mode", state.encodeMode);
+    formData.append("recovery_per_block", $("encode-recovery")?.value || "0");
     const encodePassword = $("encode-password").value;
     if (encodePassword) {
       if (encodePassword.length < state.minPasswordLength) {
@@ -1169,6 +1188,7 @@
     setBusy(submitBtn, true, "Encode to PGN", "Encoding…");
     $("encode-result").classList.add("hidden");
     $("encode-success-badge")?.classList.add("hidden");
+    $("encode-recovery-note")?.classList.add("hidden");
     resetChesscomPanel();
     renderGamesList([]);
     setReplays([], false);
@@ -1191,15 +1211,31 @@
           state.encodedPgnTruncated = Boolean(data.pgn_truncated);
           state.encodedDownloadUrl = data.download_url;
           state.encodedGames = Array.isArray(data.games) ? data.games : [];
+          state.encodedGameLabels = Array.isArray(data.game_labels) ? data.game_labels : [];
           state.copiedGames = new Set();
           state.encodedPgnFilename = data.pgn_filename;
           resetChesscomPanel();
           renderStats("encode-stats", data.stats);
 
+          const encRecNote = $("encode-recovery-note");
+          if (encRecNote) {
+            if (data.recovery_per_block > 0) {
+              const blkLabel = data.block_count === 1 ? "1 block" : `${data.block_count.toLocaleString()} blocks`;
+              encRecNote.textContent =
+                `Recovery enabled (Reed-Solomon): can survive ${data.recovery_per_block} missing or damaged game(s) per block ` +
+                `(${data.data_game_count.toLocaleString()} data + ${data.recovery_game_count.toLocaleString()} recovery = ` +
+                `${data.stats.game_count.toLocaleString()} games across ${blkLabel}).`;
+              encRecNote.classList.remove("hidden");
+            } else {
+              encRecNote.textContent = "";
+              encRecNote.classList.add("hidden");
+            }
+          }
+
           const tooManyForChesscom = data.stats.game_count > MANY_GAMES_THRESHOLD;
           $("save-chesscom").classList.toggle("hidden", tooManyForChesscom);
           $("many-games-disclaimer").classList.toggle("hidden", !tooManyForChesscom);
-          renderGamesList(tooManyForChesscom ? [] : state.encodedGames);
+          renderGamesList(tooManyForChesscom ? [] : state.encodedGames, state.encodedGameLabels);
 
           const copyBtn = $("copy-pgn");
           copyBtn.classList.remove("hidden");
@@ -1263,6 +1299,8 @@
     clearEncodeFilePreview();
     $("encode-password").value = "";
     $("encode-password-confirm").value = "";
+    if ($("encode-recovery")) $("encode-recovery").value = "0";
+    $("encode-recovery-note")?.classList.add("hidden");
     updatePasswordStrengthUI();
     estimateEncodeTime();
     $("encode-file-label").textContent = ENCODE_FILE_EMPTY_LABEL;
@@ -1286,6 +1324,7 @@
     state.encodedPgnTruncated = false;
     state.encodedDownloadUrl = null;
     state.encodedGames = [];
+    state.encodedGameLabels = [];
     state.copiedGames = new Set();
   });
 
@@ -1487,6 +1526,7 @@
     setBusy(submitBtn, true, "Decode PGN", "Decoding…");
     $("decode-result").classList.add("hidden");
     $("decode-success-badge")?.classList.add("hidden");
+    $("decode-recovery-note")?.classList.add("hidden");
 
     try {
       const response = await fetch("/api/jobs/decode", { method: "POST", body: formData });
@@ -1511,9 +1551,42 @@
           if (data.checksum_verified) flags.push("checksum verified ✓");
           if (data.file_id) flags.push(`file ID ${data.file_id}`);
           if (data.reordered) flags.push("reordered automatically");
+          if (data.recovery_per_block > 0) flags.push(`RS recovery (${data.recovery_per_block}/block)`);
+          if (data.recovered_games > 0) {
+            flags.push(`${data.recovered_games} ${data.recovered_games === 1 ? "game" : "games"} recovered`);
+          }
           const flagText = flags.length ? ` · ${flags.join(" · ")}` : "";
           $("decode-meta").textContent =
             `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;
+
+          const decRecNote = $("decode-recovery-note");
+          if (decRecNote) {
+            const parts = [];
+            if (data.recovered_games > 0) {
+              parts.push(
+                `Recovered ${data.recovered_games.toLocaleString()} missing or damaged data ` +
+                `${data.recovered_games === 1 ? "game" : "games"} using Reed-Solomon.`
+              );
+            } else if (data.missing_games > 0) {
+              parts.push(
+                `${data.missing_games.toLocaleString()} recovery ` +
+                `${data.missing_games === 1 ? "game was" : "games were"} missing — all data games were intact.`
+              );
+            }
+            if (data.damaged_games > 0) {
+              parts.push(
+                `${data.damaged_games.toLocaleString()} damaged ` +
+                `${data.damaged_games === 1 ? "game was" : "games were"} detected and treated as missing.`
+              );
+            }
+            if (parts.length > 0) {
+              decRecNote.textContent = parts.join(" ");
+              decRecNote.classList.remove("hidden");
+            } else {
+              decRecNote.textContent = "";
+              decRecNote.classList.add("hidden");
+            }
+          }
 
           const downloadBtn = $("download-decoded");
           downloadBtn.textContent = `Download ${data.filename}`;
@@ -1552,6 +1625,7 @@
           clearImagePreview();
           $("decode-result").classList.add("hidden");
     $("decode-success-badge")?.classList.add("hidden");
+    $("decode-recovery-note")?.classList.add("hidden");
           showError("decode-error", error.message);
           if (error.code === "password_required" || error.code === "wrong_password") {
             $("decode-password").classList.add("input-attention");
@@ -1585,6 +1659,7 @@
     $("decode-dropzone").classList.remove("has-file");
     $("decode-result").classList.add("hidden");
     $("decode-success-badge")?.classList.add("hidden");
+    $("decode-recovery-note")?.classList.add("hidden");
     clearImagePreview();
     clearError("decode-error");
     state.decodedResult = null;
@@ -1605,6 +1680,7 @@
     updatePasswordStrengthUI();
     estimateEncodeTime();
   });
+  $("encode-recovery")?.addEventListener("change", estimateEncodeTime);
   $("encode-text").addEventListener("input", () => {
     estimateEncodeTime();
     updateEncodeSubmitState();

@@ -152,6 +152,17 @@
             </div>
           </div>
 
+          <div class="field-group recovery-group">
+            <label for="encode-recovery">Recovery games <span class="label-optional">(optional)</span></label>
+            <select id="encode-recovery" class="recovery-select">
+              <option value="0" selected>Off (default)</option>
+              <option value="1">Survive 1 missing game per block</option>
+              <option value="2">Survive 2 missing games per block</option>
+              <option value="5">Survive 5 missing games per block</option>
+            </select>
+            <div class="hint">Adds extra Reed-Solomon games so decoding still works if some games are missing or damaged — including Game 1.</div>
+          </div>
+
           <p id="encode-estimate" class="estimate-line hidden" role="status"></p>
 
           <div class="actions">
@@ -205,6 +216,7 @@
             <p id="chesscom-steps-note" class="chesscom-note hidden"></p>
           </div>
 
+          <div id="encode-recovery-note" class="alert alert-info recovery-note hidden" role="status"></div>
           <div id="encode-stats" class="stats-grid"></div>
 
           <div id="encode-games-section" class="games-section hidden">
@@ -361,6 +373,7 @@
             </div>
           </div>
 
+          <div id="decode-recovery-note" class="alert alert-info recovery-note hidden" role="status"></div>
           <div id="decode-stats" class="stats-grid"></div>
 
           <pre id="decode-text-preview" class="code-box hidden" tabindex="0"></pre>

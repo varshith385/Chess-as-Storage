@@ -38,6 +38,7 @@ from chess_storage.envelope import (
     wrap_payload_with_info,
 )
 from chess_storage.packets import decode_packet_pgn, encode_to_packet_pgn
+from chess_storage.recovery import ALLOWED_RECOVERY_LEVELS, DEFAULT_RS_TARGET_CHUNK_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +265,28 @@ def _validate_encode_password(
         )
 
 
+def _parse_recovery_per_block(raw_value: object) -> int:
+    if raw_value is None or raw_value == "":
+        return 0
+    if isinstance(raw_value, StarletteUploadFile):
+        raise HTTPException(
+            status_code=400, detail="Recovery level must be a number (0, 1, 2, or 5)."
+        )
+    try:
+        level = int(str(raw_value).strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400, detail="Recovery level must be 0, 1, 2, or 5."
+        ) from exc
+    if level not in ALLOWED_RECOVERY_LEVELS:
+        allowed = ", ".join(str(x) for x in ALLOWED_RECOVERY_LEVELS)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Recovery games per block must be one of {allowed}.",
+        )
+    return level
+
+
 @app.get("/api/config")
 async def get_config() -> dict[str, object]:
     speed = await run_in_threadpool(get_speed_estimate)
@@ -271,6 +294,8 @@ async def get_config() -> dict[str, object]:
         "max_upload_bytes": MAX_UPLOAD_BYTES,
         "max_pgn_bytes": MAX_PGN_BYTES,
         "min_password_length": MIN_PASSWORD_LENGTH,
+        "recovery_levels": list(ALLOWED_RECOVERY_LEVELS),
+        "rs_bytes_per_game": DEFAULT_RS_TARGET_CHUNK_BYTES,
         "speed": speed,
     }
 
@@ -304,6 +329,7 @@ async def start_encode_job(request: Request) -> dict[str, object]:
             raise HTTPException(status_code=400, detail="Confirm password must be plain text.")
         password_confirm = confirm_field if "password_confirm" in form else None
         _validate_encode_password(password, password_confirm)
+        recovery_per_block = _parse_recovery_per_block(form.get("recovery_per_block"))
 
         if mode == "text":
             text_field = form.get("text")
@@ -364,6 +390,7 @@ async def start_encode_job(request: Request) -> dict[str, object]:
         input_path=input_path,
         original_size=original_size,
         password=password,
+        recovery_per_block=recovery_per_block,
     )
     return job.to_dict()
 
@@ -520,6 +547,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
             raise HTTPException(status_code=400, detail="Confirm password must be plain text.")
         password_confirm = confirm_field if "password_confirm" in form else None
         _validate_encode_password(password, password_confirm)
+        recovery_per_block = _parse_recovery_per_block(form.get("recovery_per_block"))
 
         if mode == "text":
             text_field = form.get("text")
@@ -582,7 +610,9 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         )
 
         pgn, games, file_id = await run_in_threadpool(
-            encode_to_packet_pgn, wrapped.bytes_data
+            encode_to_packet_pgn,
+            wrapped.bytes_data,
+            recovery_per_block=recovery_per_block,
         )
         stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
         replays, replays_truncated = await run_in_threadpool(_extract_game_replays, pgn)
@@ -591,6 +621,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         "pgn": pgn,
         "games": games,
         "file_id": file_id,
+        "recovery_per_block": recovery_per_block,
         "pgn_filename": _pgn_download_name(filename, mode),
         "filename": filename,
         "content_type": content_type,
@@ -703,6 +734,13 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         "sha256": envelope.sha256,
         "file_id": packet_info.file_id if packet_info else None,
         "reordered": packet_info.reordered if packet_info else False,
+        "recovery_per_block": packet_info.recovery_per_block if packet_info else 0,
+        "block_count": packet_info.total_blocks if packet_info else 1,
+        "data_game_count": packet_info.data_game_count if packet_info else stats.game_count,
+        "recovery_game_count": packet_info.recovery_game_count if packet_info else 0,
+        "recovered_games": packet_info.recovered_games if packet_info else 0,
+        "missing_games": packet_info.missing_games if packet_info else 0,
+        "damaged_games": packet_info.damaged_games if packet_info else 0,
         "stored_size": envelope.stored_size,
         "envelope_version": envelope.envelope_version,
         "is_image": is_image,

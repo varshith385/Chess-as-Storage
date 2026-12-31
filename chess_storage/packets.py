@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import math
 import os
@@ -24,6 +24,18 @@ from .codec import (
     read_game_silent,
 )
 from .envelope import verify_early_password_check
+from .recovery import (
+    DEFAULT_RS_TARGET_CHUNK_BYTES,
+    RS_PACKET_MAGIC,
+    RSBlockSpec,
+    RSPacket,
+    build_rs_packet,
+    decode_rs_block,
+    encode_rs_block_shards,
+    parse_rs_packet,
+    split_into_rs_blocks,
+    validate_recovery_level,
+)
 
 # CHP1 (12B) and CHP2 (13B, attempt after total_games) stay read-only for backward compat.
 # CHP3 places the 1-byte attempt nonce immediately after the magic bytes so every
@@ -59,6 +71,13 @@ class PacketDecodeInfo:
     total_games: int
     received_order: list[int]
     reordered: bool
+    recovery_per_block: int = 0
+    total_blocks: int = 1
+    data_game_count: int = 0
+    recovery_game_count: int = 0
+    recovered_games: int = 0
+    missing_games: int = 0
+    damaged_games: int = 0
 
 
 @dataclass(frozen=True)
@@ -73,6 +92,11 @@ class StreamEncodeResult:
     games: list[str]
     replays: list[dict[str, object]]
     replays_truncated: bool
+    recovery_per_block: int = 0
+    block_count: int = 1
+    data_game_count: int = 0
+    recovery_game_count: int = 0
+    game_labels: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -356,16 +380,245 @@ def _encode_all_games(
     raise CorruptedPGNError("Could not pack payload into single-game packets.")
 
 
+def _encode_single_rs_shard(
+    fid: bytes,
+    block_index: int,
+    total_blocks: int,
+    shard_index: int,
+    data_shards: int,
+    parity_shards: int,
+    block_data_len: int,
+    shard_data: bytes,
+    round_number: int,
+) -> tuple[str, int, int] | None:
+    for attempt in range(_MAX_ATTEMPTS_PER_GAME):
+        packet = build_rs_packet(
+            attempt=attempt,
+            file_id=fid,
+            block_index=block_index,
+            total_blocks=total_blocks,
+            shard_index=shard_index,
+            data_shards=data_shards,
+            parity_shards=parity_shards,
+            block_data_len=block_data_len,
+            shard_data=shard_data,
+        )
+        res = encode_bytes_single_game_with_stats(packet, round_number=round_number)
+        if res is not None:
+            single_pgn, plies = res
+            return single_pgn, plies, (plies + 1) // 2
+    return None
+
+
+def _encode_rs_chunk_batch(
+    args: tuple[bytes, list[tuple[int, int, int, int, int, int, int, bytes]]]
+) -> tuple[int, list[tuple[int, str, int, int]] | None]:
+    """Top-level worker function for parallel CHP4 Reed-Solomon shard encoding."""
+    fid, items = args
+    results: list[tuple[int, str, int, int]] = []
+    for (
+        round_num,
+        block_index,
+        total_blocks,
+        shard_index,
+        data_shards,
+        parity_shards,
+        block_data_len,
+        shard_data,
+    ) in items:
+        encoded = _encode_single_rs_shard(
+            fid,
+            block_index,
+            total_blocks,
+            shard_index,
+            data_shards,
+            parity_shards,
+            block_data_len,
+            shard_data,
+            round_num,
+        )
+        if encoded is None:
+            return items[0][0], None
+        single_pgn, plies, full_moves = encoded
+        results.append((round_num, single_pgn, plies, full_moves))
+    return items[0][0], results
+
+
+def _decode_rs_block_batch(
+    items: list[tuple[int, str]]
+) -> list[tuple[int, bytes | None, int, int, str | None]]:
+    """Resilient worker: validates each block independently so damaged games are isolated."""
+    results: list[tuple[int, bytes | None, int, int, str | None]] = []
+    for game_number, block_text in items:
+        try:
+            _validate_pgn_lines(io.StringIO(block_text))
+        except (IncompletePGNError, CorruptedPGNError) as exc:
+            results.append((game_number, None, 0, 0, str(exc)))
+            continue
+        game = read_game_silent(io.StringIO(block_text))
+        if game is None:
+            results.append((game_number, None, 0, 0, f"Game {game_number} could not be parsed."))
+            continue
+        if game.errors:
+            results.append((game_number, None, 0, 0, f"Damaged PGN in game {game_number}: {game.errors[0]}"))
+            continue
+        plies = sum(1 for _ in game.mainline_moves())
+        full_moves = (plies + 1) // 2
+        try:
+            raw = decode_single_game_obj(game, game_number=game_number)
+        except (IncompletePGNError, CorruptedPGNError) as exc:
+            results.append((game_number, None, plies, full_moves, str(exc)))
+            continue
+        results.append((game_number, raw, plies, full_moves, None))
+    return results
+
+
+def _encode_all_rs_games(
+    envelope_bytes: bytes,
+    *,
+    recovery_per_block: int,
+    file_id: bytes | None = None,
+    target_chunk_bytes: int = DEFAULT_RS_TARGET_CHUNK_BYTES,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bytes, list[tuple[str, int, int]], int, int, int, list[str]]:
+    validate_recovery_level(recovery_per_block)
+    if file_id is None:
+        fid = os.urandom(_FILE_ID_BYTES)
+    elif len(file_id) == _FILE_ID_BYTES:
+        fid = file_id
+    else:
+        raise ValueError(f"file_id must be exactly {_FILE_ID_BYTES} bytes.")
+
+    chunk_target = max(1, target_chunk_bytes)
+    for _ in range(_MAX_SPLIT_RETRIES):
+        _check_cancel(cancel_event)
+        block_plans = split_into_rs_blocks(
+            envelope_bytes,
+            recovery_per_block=recovery_per_block,
+            target_chunk_bytes=chunk_target,
+        )
+        total_blocks = len(block_plans)
+        items: list[tuple[int, int, int, int, int, int, int, bytes]] = []
+        labels: list[str] = []
+        data_game_count = 0
+        recovery_game_count = 0
+        round_num = 0
+
+        for block_index, block_bytes, data_shards, parity_shards in block_plans:
+            _check_cancel(cancel_event)
+            shards = encode_rs_block_shards(
+                block_bytes,
+                data_shards=data_shards,
+                parity_shards=parity_shards,
+            )
+            block_data_len = len(block_bytes)
+            for shard_index, shard_data in enumerate(shards):
+                round_num += 1
+                items.append(
+                    (
+                        round_num,
+                        block_index,
+                        total_blocks,
+                        shard_index,
+                        data_shards,
+                        parity_shards,
+                        block_data_len,
+                        shard_data,
+                    )
+                )
+                if shard_index < data_shards:
+                    labels.append("data")
+                    data_game_count += 1
+                else:
+                    labels.append("recovery")
+                    recovery_game_count += 1
+
+        total_games = len(items)
+        encoded_by_round: dict[int, tuple[str, int, int]] = {}
+        failed = False
+
+        if total_games < _PARALLEL_THRESHOLD_GAMES:
+            for done, item in enumerate(items, start=1):
+                _check_cancel(cancel_event)
+                rnum, b_idx, t_blk, s_idx, k, m, b_len, s_data = item
+                res = _encode_single_rs_shard(
+                    fid, b_idx, t_blk, s_idx, k, m, b_len, s_data, rnum
+                )
+                if res is None:
+                    failed = True
+                    break
+                encoded_by_round[rnum] = res
+                if progress_cb is not None:
+                    progress_cb(done, total_games)
+        else:
+            batches = [
+                (fid, items[i : i + _BATCH_SIZE])
+                for i in range(0, total_games, _BATCH_SIZE)
+            ]
+            completed = 0
+            executor = ProcessPoolExecutor(max_workers=_worker_count())
+            try:
+                futures = {executor.submit(_encode_rs_chunk_batch, b) for b in batches}
+                while futures:
+                    _check_cancel(cancel_event)
+                    done_set, futures = wait(
+                        futures, timeout=0.25, return_when=FIRST_COMPLETED
+                    )
+                    for fut in done_set:
+                        _, batch_results = fut.result()
+                        if batch_results is None:
+                            failed = True
+                            break
+                        for rnum, single_pgn, plies, full_moves in batch_results:
+                            encoded_by_round[rnum] = (single_pgn, plies, full_moves)
+                        completed += len(batch_results)
+                        if progress_cb is not None:
+                            progress_cb(completed, total_games)
+                    if failed:
+                        break
+            finally:
+                executor.shutdown(
+                    wait=not (failed or (cancel_event and cancel_event.is_set())),
+                    cancel_futures=True,
+                )
+
+        if not failed:
+            ordered = [encoded_by_round[i] for i in range(1, total_games + 1)]
+            return fid, ordered, total_blocks, data_game_count, recovery_game_count, labels
+
+        if chunk_target <= 16:
+            break
+        chunk_target = max(16, math.floor(chunk_target * 0.8))
+
+    raise CorruptedPGNError("Could not pack payload into recovery-protected game packets.")
+
+
 def encode_to_packet_pgn(
     envelope_bytes: bytes,
     *,
     file_id: bytes | None = None,
     target_chunk_bytes: int = DEFAULT_TARGET_CHUNK_BYTES,
+    recovery_per_block: int = 0,
 ) -> tuple[str, list[str], str]:
-    """Split envelope bytes into self-contained single-game CHP2 PGNs."""
-    fid, ordered = _encode_all_games(
-        envelope_bytes, file_id=file_id, target_chunk_bytes=target_chunk_bytes
-    )
+    """Split envelope bytes into self-contained single-game CHP3 (or CHP4 RS) PGNs."""
+    validate_recovery_level(recovery_per_block)
+    if recovery_per_block > 0:
+        rs_target = (
+            DEFAULT_RS_TARGET_CHUNK_BYTES
+            if target_chunk_bytes == DEFAULT_TARGET_CHUNK_BYTES
+            else target_chunk_bytes
+        )
+        fid, ordered, _blocks, _data_n, _rec_n, _labels = _encode_all_rs_games(
+            envelope_bytes,
+            recovery_per_block=recovery_per_block,
+            file_id=file_id,
+            target_chunk_bytes=rs_target,
+        )
+    else:
+        fid, ordered = _encode_all_games(
+            envelope_bytes, file_id=file_id, target_chunk_bytes=target_chunk_bytes
+        )
     game_pgns = [entry[0] for entry in ordered]
     return "\n\n".join(game_pgns) + "\n", game_pgns, fid.hex()
 
@@ -374,13 +627,34 @@ def encode_to_packet_file(
     envelope_bytes: bytes,
     out_path: Path,
     *,
+    recovery_per_block: int = 0,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> StreamEncodeResult:
-    """Stream encoded CHP2 games directly to out_path and return compact UI metadata."""
-    fid, ordered = _encode_all_games(
-        envelope_bytes, progress_cb=progress_cb, cancel_event=cancel_event
-    )
+    """Stream encoded CHP3 (or CHP4 RS) games directly to out_path and return UI metadata."""
+    validate_recovery_level(recovery_per_block)
+    if recovery_per_block > 0:
+        (
+            fid,
+            ordered,
+            block_count,
+            data_game_count,
+            recovery_game_count,
+            labels,
+        ) = _encode_all_rs_games(
+            envelope_bytes,
+            recovery_per_block=recovery_per_block,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+    else:
+        fid, ordered = _encode_all_games(
+            envelope_bytes, progress_cb=progress_cb, cancel_event=cancel_event
+        )
+        block_count = 1
+        data_game_count = len(ordered)
+        recovery_game_count = 0
+        labels = ["data"] * data_game_count if data_game_count <= _MAX_REPLAY_GAMES else []
 
     total_games = len(ordered)
     total_plies = 0
@@ -433,6 +707,297 @@ def encode_to_packet_file(
         games=small_games,
         replays=replays,
         replays_truncated=total_games > _MAX_REPLAY_GAMES,
+        recovery_per_block=recovery_per_block,
+        block_count=block_count,
+        data_game_count=data_game_count,
+        recovery_game_count=recovery_game_count,
+        game_labels=labels if total_games <= _MAX_REPLAY_GAMES else [],
+    )
+
+
+def _try_decode_resilient_rs_stream(
+    handle: io.TextIOBase,
+    *,
+    password: str | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> StreamDecodeResult | None:
+    """Decode a CHP4 Reed-Solomon PGN stream, treating damaged games as missing.
+
+    Returns None if the stream contains no valid CHP4 packets so callers can
+    fall back to strict legacy CHP3/CHP2/CHP1/Step-1 error handling.
+    """
+    handle.seek(0)
+    raw_blocks: list[tuple[int, str]] = []
+    # Collect game blocks first so we can parallelize large 3 MB files.
+    for idx, block_text in enumerate(_iter_pgn_game_blocks(handle), start=1):
+        _check_cancel(cancel_event)
+        if block_text.strip():
+            raw_blocks.append((idx, block_text))
+
+    if not raw_blocks:
+        return None
+
+    # Quick probe on small/large streams: check if any game is CHP4 before spawning workers.
+    # For large streams (>= parallel threshold), check up to 16 blocks first so a broken
+    # legacy file fails fast without spinning up a process pool.
+    probe_limit = min(len(raw_blocks), 16)
+    has_chp4 = False
+    for gnum, block_text in raw_blocks[:probe_limit]:
+        _check_cancel(cancel_event)
+        try:
+            _validate_pgn_lines(io.StringIO(block_text))
+            g = read_game_silent(io.StringIO(block_text))
+            if g is None or g.errors:
+                continue
+            raw = decode_single_game_obj(g, game_number=gnum)
+        except (IncompletePGNError, CorruptedPGNError):
+            continue
+        if parse_rs_packet(raw) is not None:
+            has_chp4 = True
+            break
+
+    if not has_chp4 and len(raw_blocks) > probe_limit:
+        # Rare edge case: first 16 games were all damaged in a larger CHP4 file.
+        for gnum, block_text in raw_blocks[probe_limit:]:
+            _check_cancel(cancel_event)
+            try:
+                _validate_pgn_lines(io.StringIO(block_text))
+                g = read_game_silent(io.StringIO(block_text))
+                if g is None or g.errors:
+                    continue
+                raw = decode_single_game_obj(g, game_number=gnum)
+            except (IncompletePGNError, CorruptedPGNError):
+                continue
+            if parse_rs_packet(raw) is not None:
+                has_chp4 = True
+                break
+
+    if not has_chp4:
+        return None
+
+    game_count = len(raw_blocks)
+    rs_packets: list[tuple[int, RSPacket]] = []
+    damaged_games = 0
+    total_plies = 0
+    total_full_moves = 0
+    early_checked = False
+    completed = 0
+
+    def _consume_decoded(
+        gnum: int,
+        raw: bytes | None,
+        plies: int,
+        full_moves: int,
+        err: str | None,
+    ) -> None:
+        nonlocal damaged_games, total_plies, total_full_moves, early_checked
+        total_plies += plies
+        total_full_moves += full_moves
+        if err is not None or raw is None:
+            damaged_games += 1
+            return
+        parsed = parse_rs_packet(raw)
+        if parsed is None:
+            damaged_games += 1
+            return
+        if not early_checked and parsed.block_index == 1 and parsed.shard_index == 0:
+            early_checked = verify_early_password_check(parsed.shard_data, password)
+        rs_packets.append((gnum, parsed))
+
+    if game_count < _PARALLEL_THRESHOLD_GAMES:
+        for batch_res in _decode_rs_block_batch(raw_blocks):
+            _check_cancel(cancel_event)
+            _consume_decoded(*batch_res)
+            completed += 1
+            if progress_cb is not None and (completed % 8 == 0 or completed == game_count):
+                progress_cb(completed, game_count)
+    else:
+        batches = [
+            raw_blocks[i : i + _BATCH_SIZE]
+            for i in range(0, game_count, _BATCH_SIZE)
+        ]
+        early_auth_error: Exception | None = None
+        executor = ProcessPoolExecutor(max_workers=_worker_count())
+        try:
+            futures = {executor.submit(_decode_rs_block_batch, b) for b in batches}
+            while futures:
+                _check_cancel(cancel_event)
+                done_set, futures = wait(
+                    futures, timeout=0.25, return_when=FIRST_COMPLETED
+                )
+                for fut in done_set:
+                    for item in fut.result():
+                        try:
+                            _consume_decoded(*item)
+                        except Exception as auth_exc:
+                            early_auth_error = auth_exc
+                            break
+                        completed += 1
+                    if early_auth_error is not None:
+                        break
+                    if progress_cb is not None:
+                        progress_cb(completed, game_count)
+                if early_auth_error is not None:
+                    break
+        finally:
+            executor.shutdown(
+                wait=not (
+                    early_auth_error is not None
+                    or (cancel_event and cancel_event.is_set())
+                ),
+                cancel_futures=True,
+            )
+        if early_auth_error is not None:
+            raise early_auth_error
+
+    by_file: dict[str, list[tuple[int, RSPacket]]] = defaultdict(list)
+    for gnum, pkt in rs_packets:
+        by_file[pkt.file_id].append((gnum, pkt))
+
+    if len(by_file) > 1:
+        summary_parts = []
+        for fid, items in by_file.items():
+            blocks_seen = sorted({p.block_index for _, p in items})
+            summary_parts.append(f"file {fid} ({len(items)} game(s), block(s) {blocks_seen[:5]})")
+        raise CorruptedPGNError(
+            "Games belong to different files: "
+            + "; ".join(summary_parts)
+            + ". Please paste games from only one file."
+        )
+
+    file_id_hex, file_items = next(iter(by_file.items()))
+    # Preserve original input order for reordered detection.
+    file_items.sort(key=lambda pair: pair[0])
+
+    total_blocks_set = {p.total_blocks for _, p in file_items}
+    if len(total_blocks_set) > 1:
+        raise CorruptedPGNError(
+            f"Conflicting total block counts for file ID {file_id_hex}: {sorted(total_blocks_set)}."
+        )
+    total_blocks = next(iter(total_blocks_set))
+
+    block_specs: dict[int, RSBlockSpec] = {}
+    block_shards: dict[int, dict[int, bytes]] = defaultdict(dict)
+    received_keys: list[tuple[int, int]] = []
+
+    for _gnum, pkt in file_items:
+        spec = RSBlockSpec(
+            block_index=pkt.block_index,
+            total_blocks=pkt.total_blocks,
+            data_shards=pkt.data_shards,
+            parity_shards=pkt.parity_shards,
+            block_data_len=pkt.block_data_len,
+        )
+        existing_spec = block_specs.get(pkt.block_index)
+        if existing_spec is not None and existing_spec != spec:
+            raise CorruptedPGNError(
+                f"Conflicting metadata in block {pkt.block_index} for file ID {file_id_hex}."
+            )
+        block_specs[pkt.block_index] = spec
+
+        existing_shard = block_shards[pkt.block_index].get(pkt.shard_index)
+        if existing_shard is not None:
+            if existing_shard != pkt.shard_data:
+                # Conflicting copies mean corruption; treat the shard as damaged/missing.
+                block_shards[pkt.block_index].pop(pkt.shard_index, None)
+                damaged_games += 1
+            continue
+        block_shards[pkt.block_index][pkt.shard_index] = pkt.shard_data
+        received_keys.append((pkt.block_index, pkt.shard_index))
+
+    # First check unrecoverable or completely missing blocks so the error reports exact shortfall.
+    unrecoverable: list[str] = []
+    missing_blocks = [b for b in range(1, total_blocks + 1) if b not in block_specs]
+    if missing_blocks:
+        shown = ", ".join(str(b) for b in missing_blocks[:5])
+        extra = f" (+{len(missing_blocks) - 5} more)" if len(missing_blocks) > 5 else ""
+        unrecoverable.append(f"block(s) {shown}{extra} are completely missing")
+
+    for b_idx in range(1, total_blocks + 1):
+        spec = block_specs.get(b_idx)
+        if spec is None:
+            continue
+        present = len(block_shards[b_idx])
+        missing_count = spec.total_shards - present
+        if missing_count > spec.parity_shards:
+            needed = missing_count - spec.parity_shards
+            unrecoverable.append(
+                f"block {b_idx} has {present} of {spec.total_shards} games "
+                f"(needs at least {spec.data_shards} — {needed} more game(s) needed)"
+            )
+
+    if unrecoverable:
+        shown_errs = "; ".join(unrecoverable[:5])
+        if len(unrecoverable) > 5:
+            shown_errs += f"; and {len(unrecoverable) - 5} more block(s)"
+        dmg_note = (
+            f" {damaged_games} damaged game(s) were detected and treated as missing."
+            if damaged_games > 0
+            else ""
+        )
+        raise IncompletePGNError(
+            f"Cannot recover file ID {file_id_hex}: {shown_errs}.{dmg_note}"
+        )
+
+    # Reconstruct Block 1 first so encrypted CHS3 files fail early on wrong password
+    # even when Game 1 itself was missing or damaged.
+    block_outputs: dict[int, bytes] = {}
+    recovered_data_games = 0
+    total_data_games = 0
+    total_recovery_games = 0
+    total_expected_games = 0
+    valid_unique_games = 0
+    max_parity = 0
+
+    for b_idx in range(1, total_blocks + 1):
+        _check_cancel(cancel_event)
+        spec = block_specs[b_idx]
+        total_data_games += spec.data_shards
+        total_recovery_games += spec.parity_shards
+        total_expected_games += spec.total_shards
+        valid_unique_games += len(block_shards[b_idx])
+        max_parity = max(max_parity, spec.parity_shards)
+
+        block_bytes, rec_count = decode_rs_block(spec, block_shards[b_idx])
+        block_outputs[b_idx] = block_bytes
+        recovered_data_games += rec_count
+
+        if b_idx == 1 and not early_checked:
+            early_checked = verify_early_password_check(block_bytes, password)
+
+    assembled = b"".join(block_outputs[b_idx] for b_idx in range(1, total_blocks + 1))
+    missing_games = total_expected_games - valid_unique_games
+
+    # Map valid keys to global 1-based positions for reordered display.
+    ordered_positions: list[int] = []
+    block_base: dict[int, int] = {}
+    cursor = 0
+    for b_idx in range(1, total_blocks + 1):
+        block_base[b_idx] = cursor
+        cursor += block_specs[b_idx].total_shards
+    for b_idx, s_idx in received_keys:
+        ordered_positions.append(block_base[b_idx] + s_idx + 1)
+
+    info = PacketDecodeInfo(
+        file_id=file_id_hex,
+        total_games=total_expected_games,
+        received_order=ordered_positions,
+        reordered=ordered_positions != sorted(ordered_positions),
+        recovery_per_block=max_parity,
+        total_blocks=total_blocks,
+        data_game_count=total_data_games,
+        recovery_game_count=total_recovery_games,
+        recovered_games=recovered_data_games,
+        missing_games=missing_games,
+        damaged_games=damaged_games,
+    )
+    return StreamDecodeResult(
+        decoded_bytes=assembled,
+        packet_info=info,
+        game_count=game_count,
+        move_count=total_plies,
+        full_moves=total_full_moves,
     )
 
 
@@ -443,16 +1008,36 @@ def _decode_packet_stream(
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> StreamDecodeResult:
-    """Single-pass streaming decoder supporting CHP3/CHP2/CHP1 packets and legacy PGNs."""
-    # Validate syntax line-by-line in O(1) memory before parsing games.
+    """Single-pass streaming decoder supporting CHP4 (RS), CHP3/CHP2/CHP1, and legacy PGNs."""
+    # Validate syntax line-by-line in O(1) memory first. If a CHP4 recovery file has a
+    # syntax-damaged game, fall back to per-game resilient recovery before failing.
     handle.seek(0)
-    _validate_pgn_lines(handle)
+    try:
+        _validate_pgn_lines(handle)
+    except (IncompletePGNError, CorruptedPGNError) as syntax_exc:
+        rs_result = _try_decode_resilient_rs_stream(
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if rs_result is not None:
+            return rs_result
+        raise syntax_exc
 
     handle.seek(0)
     first_game = read_game_silent(handle)
     if first_game is None:
         raise IncompletePGNError("PGN contains no chess moves to decode.")
     if first_game.errors:
+        rs_result = _try_decode_resilient_rs_stream(
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if rs_result is not None:
+            return rs_result
         raise CorruptedPGNError(f"Damaged PGN in game 1: {first_game.errors[0]}")
 
     first_plies = sum(1 for _ in first_game.mainline_moves())
@@ -462,7 +1047,15 @@ def _decode_packet_stream(
     # with IncompletePGNError, signaling us to fall back cleanly.
     try:
         first_raw = decode_single_game_obj(first_game, game_number=1)
-    except IncompletePGNError:
+    except (IncompletePGNError, CorruptedPGNError):
+        rs_result = _try_decode_resilient_rs_stream(
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if rs_result is not None:
+            return rs_result
         handle.seek(0)
         legacy_text = handle.read()
         legacy_bytes = decode_pgn(legacy_text)
@@ -475,8 +1068,27 @@ def _decode_packet_stream(
             full_moves=f_count,
         )
 
+    if first_raw.startswith(RS_PACKET_MAGIC):
+        rs_result = _try_decode_resilient_rs_stream(
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if rs_result is not None:
+            return rs_result
+
     first_packet = _parse_packet(first_raw)
     if first_packet is None:
+        # Game 1 might be damaged (flipped moves scrambling magic) in a CHP4 file.
+        rs_result = _try_decode_resilient_rs_stream(
+            handle,
+            password=password,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        if rs_result is not None:
+            return rs_result
         handle.seek(0)
         legacy_text = handle.read()
         legacy_bytes = decode_pgn(legacy_text)

@@ -222,6 +222,7 @@ class JobManager:
         input_path: Path,
         original_size: int,
         password: str | None,
+        recovery_per_block: int = 0,
     ) -> None:
         def runner() -> None:
             acquired = False
@@ -266,6 +267,7 @@ class JobManager:
                 res = encode_to_packet_file(
                     wrapped.bytes_data,
                     output_path,
+                    recovery_per_block=recovery_per_block,
                     progress_cb=on_progress,
                     cancel_event=job.cancel_event,
                 )
@@ -300,6 +302,11 @@ class JobManager:
                         "pgn_preview": res.pgn_preview,
                         "pgn_truncated": res.pgn_truncated,
                         "games": res.games,
+                        "game_labels": res.game_labels,
+                        "recovery_per_block": res.recovery_per_block,
+                        "block_count": res.block_count,
+                        "data_game_count": res.data_game_count,
+                        "recovery_game_count": res.recovery_game_count,
                         "replays": res.replays,
                         "replays_truncated": res.replays_truncated,
                         "download_url": f"/api/jobs/{job.job_id}/download",
@@ -427,6 +434,13 @@ class JobManager:
                         "sha256": envelope.sha256,
                         "file_id": res.packet_info.file_id if res.packet_info else None,
                         "reordered": res.packet_info.reordered if res.packet_info else False,
+                        "recovery_per_block": res.packet_info.recovery_per_block if res.packet_info else 0,
+                        "block_count": res.packet_info.total_blocks if res.packet_info else 1,
+                        "data_game_count": res.packet_info.data_game_count if res.packet_info else res.game_count,
+                        "recovery_game_count": res.packet_info.recovery_game_count if res.packet_info else 0,
+                        "recovered_games": res.packet_info.recovered_games if res.packet_info else 0,
+                        "missing_games": res.packet_info.missing_games if res.packet_info else 0,
+                        "damaged_games": res.packet_info.damaged_games if res.packet_info else 0,
                         "stored_size": envelope.stored_size,
                         "envelope_version": envelope.envelope_version,
                         "is_image": is_image,
