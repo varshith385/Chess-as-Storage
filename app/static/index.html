@@ -71,6 +71,17 @@
             </div>
           </div>
 
+          <div class="field-group password-group">
+            <label for="encode-password">Password <span class="label-optional">(optional)</span></label>
+            <input
+              id="encode-password"
+              type="password"
+              autocomplete="new-password"
+              placeholder="Leave blank to skip encryption"
+            />
+            <div class="hint">Uses AES-256-GCM with PBKDF2-SHA256 (600,000 iterations) to encrypt both content and filename.</div>
+          </div>
+
           <div class="actions">
             <button id="encode-submit" class="btn btn-primary" type="submit">Encode to PGN</button>
             <button id="encode-clear" class="btn btn-ghost" type="button">Clear</button>
@@ -141,6 +152,16 @@
                 <span id="decode-file-hint">Max 2 MB</span>
               </div>
             </div>
+          </div>
+
+          <div class="field-group password-group">
+            <label for="decode-password">Password <span class="label-optional">(if encrypted)</span></label>
+            <input
+              id="decode-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="Enter password only for encrypted PGNs"
+            />
           </div>
 
           <div class="actions">

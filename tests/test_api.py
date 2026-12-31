@@ -359,3 +359,72 @@ def test_corrupted_compressed_payload_raises_error() -> None:
     assert "corrupted" in dec.json()["detail"].lower()
 
 
+def test_encryption_round_trip_hides_metadata_and_checks_password() -> None:
+    from chess_storage import decode_pgn
+
+    secret_name = "top-secret-notes.txt"
+    secret_body = ("very secret " * 60).encode("utf-8")
+    password = " correct horse battery staple "  # spaces preserved
+
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file", "password": password},
+        files={"file": (secret_name, secret_body, "text/plain")},
+    )
+    assert enc.status_code == 200
+    j_enc = enc.json()
+    assert j_enc["encrypted"] is True
+    assert j_enc["compressed"] is True
+
+    # Decoded raw bytes must NOT reveal the filename or plaintext before decryption.
+    raw_decoded = decode_pgn(j_enc["pgn"])
+    assert secret_name.encode("utf-8") not in raw_decoded
+    assert b"very secret" not in raw_decoded
+
+    # Missing password
+    no_pw = client.post("/api/decode", data={"pgn_text": j_enc["pgn"]})
+    assert no_pw.status_code == 400
+    assert no_pw.json()["error_code"] == "password_required"
+
+    # Wrong password (including trimmed password, proving spaces are respected)
+    wrong_pw = client.post(
+        "/api/decode",
+        data={"pgn_text": j_enc["pgn"], "password": password.strip()},
+    )
+    assert wrong_pw.status_code == 400
+    assert wrong_pw.json()["error_code"] == "wrong_password"
+
+    # Right password recovers exact bytes, metadata, and compression flag.
+    ok = client.post(
+        "/api/decode",
+        data={"pgn_text": j_enc["pgn"], "password": password},
+    )
+    assert ok.status_code == 200
+    j_ok = ok.json()
+    assert j_ok["encrypted"] is True
+    assert j_ok["compressed"] is True
+    assert j_ok["filename"] == secret_name
+    assert base64.b64decode(j_ok["data_base64"]) == secret_body
+
+
+def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
+    from chess_storage import decode_pgn
+
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "text", "text": "tamper test", "password": "pw123"},
+    )
+    raw = bytearray(decode_pgn(enc.json()["pgn"]))
+    # Flip the last byte of the AES-GCM ciphertext/tag.
+    raw[-1] ^= 0x01
+    tampered_pgn = encode_bytes(bytes(raw))
+
+    res = client.post(
+        "/api/decode",
+        data={"pgn_text": tampered_pgn, "password": "pw123"},
+    )
+    assert res.status_code == 400
+    assert res.json()["error_code"] == "wrong_password"
+
+
+

@@ -18,6 +18,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from chess_storage import ChessStorageError, decode_pgn, encode_bytes
 from chess_storage.envelope import (
+    DecryptionError,
+    PasswordRequiredError,
     inspect_pgn,
     is_previewable_utf8,
     sanitize_filename,
@@ -73,6 +75,26 @@ def _split_pgn_games(pgn_text: str) -> list[str]:
     while (game := chess.pgn.read_game(stream)) is not None:
         games.append(str(game))
     return games
+
+
+@app.exception_handler(PasswordRequiredError)
+async def handle_password_required(
+    _request: Request, exc: PasswordRequiredError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={"detail": str(exc), "error_code": "password_required"},
+    )
+
+
+@app.exception_handler(DecryptionError)
+async def handle_decryption_error(
+    _request: Request, exc: DecryptionError
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=400,
+        content={"detail": str(exc), "error_code": "wrong_password"},
+    )
 
 
 @app.exception_handler(ChessStorageError)
@@ -139,6 +161,11 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
 
     try:
         mode = str(form.get("mode") or "text")
+        password_field = form.get("password")
+        if isinstance(password_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Password must be plain text.")
+        password = password_field if password_field else None
+
         if mode == "text":
             text_field = form.get("text")
             if isinstance(text_field, StarletteUploadFile):
@@ -178,14 +205,16 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
     finally:
         await form.close()
 
-    wrapped = wrap_payload_with_info(
+    # PBKDF2 key derivation + encoding are CPU-bound; keep them off the event loop.
+    wrapped = await run_in_threadpool(
+        wrap_payload_with_info,
         kind=mode,
         filename=filename,
         content_type=content_type,
         data=raw,
+        password=password,
     )
 
-    # Encoding is CPU-bound pure Python; run off the event loop so other requests stay responsive.
     pgn = await run_in_threadpool(encode_bytes, wrapped.bytes_data)
     games = await run_in_threadpool(_split_pgn_games, pgn)
     stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
@@ -198,6 +227,7 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         "content_type": content_type,
         "kind": mode,
         "compressed": wrapped.compressed,
+        "encrypted": wrapped.encrypted,
         "stored_size": wrapped.stored_size,
         "stats": stats.to_dict(),
     }
@@ -219,6 +249,11 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         raise
 
     try:
+        password_field = form.get("password")
+        if isinstance(password_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Password must be plain text.")
+        password = password_field if password_field else None
+
         pgn_file = form.get("pgn_file")
         if isinstance(pgn_file, StarletteUploadFile) and pgn_file.filename:
             pgn_bytes = await pgn_file.read(MAX_PGN_BYTES + 1)
@@ -258,7 +293,7 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         )
 
     decoded_raw = await run_in_threadpool(decode_pgn, source_pgn)
-    envelope = unwrap_payload(decoded_raw)
+    envelope = await run_in_threadpool(unwrap_payload, decoded_raw, password=password)
     stats = await run_in_threadpool(
         inspect_pgn, source_pgn, original_size=len(envelope.data)
     )
@@ -274,6 +309,7 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         "content_type": envelope.content_type,
         "has_envelope": envelope.has_envelope,
         "compressed": envelope.compressed,
+        "encrypted": envelope.encrypted,
         "stored_size": envelope.stored_size,
         "envelope_version": envelope.envelope_version,
         "is_image": is_image,

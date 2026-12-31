@@ -123,7 +123,9 @@
       // Non-JSON error (e.g. proxy error) still gets a readable fallback message.
     }
     if (!response.ok) {
-      throw new Error(data?.detail || `Request failed (HTTP ${response.status}).`);
+      const error = new Error(data?.detail || `Request failed (HTTP ${response.status}).`);
+      error.code = data?.error_code || null;
+      throw error;
     }
     return data;
   }
@@ -329,6 +331,10 @@
 
     const formData = new FormData();
     formData.append("mode", state.encodeMode);
+    const encodePassword = $("encode-password").value;
+    if (encodePassword) {
+      formData.append("password", encodePassword);
+    }
 
     if (state.encodeMode === "text") {
       formData.append("text", $("encode-text").value);
@@ -377,6 +383,7 @@
   $("encode-clear").addEventListener("click", () => {
     $("encode-text").value = "";
     $("encode-file").value = "";
+    $("encode-password").value = "";
     $("encode-file-label").textContent = "Drop a file here or click to browse";
     $("encode-result").classList.add("hidden");
     resetChesscomPanel();
@@ -444,8 +451,13 @@
     event.preventDefault();
     clearError("decode-error");
     clearImagePreview();
+    $("decode-password").classList.remove("input-attention");
 
     const formData = new FormData();
+    const decodePassword = $("decode-password").value;
+    if (decodePassword) {
+      formData.append("password", decodePassword);
+    }
     if (state.decodeMode === "paste") {
       const pgnText = $("decode-pgn-text").value;
       if (!pgnText.trim()) {
@@ -482,8 +494,12 @@
       const metaSource = data.has_envelope
         ? "Metadata recovered from encoded moves"
         : "No metadata envelope (raw codec PGN)";
+      const flags = [];
+      if (data.compressed) flags.push("compressed");
+      if (data.encrypted) flags.push("encrypted");
+      const flagText = flags.length ? ` · ${flags.join(" + ")}` : "";
       $("decode-meta").textContent =
-        `${data.filename} · ${data.content_type} · ${metaSource}`;
+        `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;
 
       const downloadBtn = $("download-decoded");
       downloadBtn.textContent = `Download ${data.filename}`;
@@ -522,6 +538,10 @@
       clearImagePreview();
       $("decode-result").classList.add("hidden");
       showError("decode-error", error.message);
+      if (error.code === "password_required" || error.code === "wrong_password") {
+        $("decode-password").classList.add("input-attention");
+        $("decode-password").focus();
+      }
     } finally {
       setBusy(submitBtn, false, "Decode PGN", "Decoding…");
     }
@@ -530,6 +550,8 @@
   $("decode-clear").addEventListener("click", () => {
     $("decode-pgn-text").value = "";
     $("decode-pgn-file").value = "";
+    $("decode-password").value = "";
+    $("decode-password").classList.remove("input-attention");
     $("decode-file-label").textContent = "Drop a .pgn file here or click to browse";
     $("decode-result").classList.add("hidden");
     clearImagePreview();
