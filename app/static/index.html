@@ -7,6 +7,13 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <div id="intro-overlay" class="intro-overlay hidden" role="dialog" aria-label="Chess as Storage intro" aria-modal="true">
+    <canvas id="intro-canvas" class="intro-canvas" aria-hidden="true"></canvas>
+    <button id="intro-skip" class="btn btn-secondary btn-small intro-skip" type="button">
+      Skip intro <span class="intro-esc">Esc</span>
+    </button>
+  </div>
+
   <div class="page-shell">
     <header class="hero">
       <div class="brand">
@@ -345,9 +352,12 @@
 
     <footer class="footer">
       Filename and MIME type are packed inside the chess moves themselves, so modified PGN headers won't break decoding.
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <button id="replay-intro" class="footer-link" type="button">Replay intro</button>
     </footer>
   </div>
 
+  <script src="/static/intro.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

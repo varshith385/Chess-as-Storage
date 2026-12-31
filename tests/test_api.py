@@ -1019,6 +1019,26 @@ def test_small_result_not_truncated_and_copy_pgn_present() -> None:
     assert copy_pos < dl_pos
 
 
+def test_intro_elements_and_script_served_with_csp() -> None:
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "content-security-policy" in res.headers
+    html = res.text
+    for marker in (
+        'id="intro-overlay"',
+        'id="intro-canvas"',
+        'id="intro-skip"',
+        'id="replay-intro"',
+        'src="/static/intro.js"',
+    ):
+        assert marker in html
+
+    js_res = client.get("/static/intro.js")
+    assert js_res.status_code == 200
+    assert "Chess as Storage" in js_res.text
+
+
+
 
 
 
