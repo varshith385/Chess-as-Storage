@@ -570,6 +570,33 @@ def test_legacy_chp1_packets_still_decode() -> None:
     assert j["text_preview"] == payload.decode("utf-8")
 
 
+def test_legacy_chp2_packets_still_decode() -> None:
+    import json
+
+    meta = json.dumps(
+        {
+            "kind": "text",
+            "filename": "old-v2.txt",
+            "content_type": "text/plain; charset=utf-8",
+            "compressed": False,
+        }
+    ).encode("utf-8")
+    payload = b"legacy CHP2 packet round-trip!"
+    env = b"CHS2" + len(meta).to_bytes(4, "big") + meta + payload
+    fid = b"\xca\xfe\xba\xbe"
+    mid = len(env) // 2
+    p1 = b"CHP2" + fid + (1).to_bytes(2, "big") + (2).to_bytes(2, "big") + b"\x00" + env[:mid]
+    p2 = b"CHP2" + fid + (2).to_bytes(2, "big") + (2).to_bytes(2, "big") + b"\x01" + env[mid:]
+
+    rejoined = encode_bytes(p2).strip() + "\n\n" + encode_bytes(p1).strip()
+    dec = client.post("/api/decode", data={"pgn_text": rejoined})
+    assert dec.status_code == 200
+    j = dec.json()
+    assert j["file_id"] == "cafebabe"
+    assert j["reordered"] is True
+    assert j["text_preview"] == payload.decode("utf-8")
+
+
 def test_large_random_payload_packs_reliably_in_chp2() -> None:
     payload = os.urandom(8192)
     enc = client.post(
@@ -617,8 +644,8 @@ def test_decompression_bomb_rejected_and_large_text_skips_preview() -> None:
     assert res.status_code == 400
     assert "safety limit" in res.json()["detail"].lower()
 
-    # Valid text larger than MAX_TEXT_PREVIEW_BYTES (256 KB) still decodes safely without text_preview.
-    big_text = b"A" * (300 * 1024)
+    # Valid text larger than MAX_TEXT_PREVIEW_BYTES (64 KB) still decodes safely without text_preview.
+    big_text = b"A" * (128 * 1024)
     big_z = zlib.compress(big_text, level=9)
     meta_text = json.dumps(
         {
@@ -730,6 +757,107 @@ def test_content_type_sanitization() -> None:
     )
     assert enc.status_code == 200
     assert enc.json()["content_type"] == "application/octet-stream"
+
+
+def _wait_for_job(job_id: str, timeout_s: float = 30.0) -> dict[str, object]:
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        res = client.get(f"/api/jobs/{job_id}")
+        assert res.status_code == 200
+        body = res.json()
+        if body["status"] in ("done", "error", "cancelled"):
+            return body
+        time.sleep(0.05)
+    raise AssertionError(f"Job {job_id} did not finish within {timeout_s}s.")
+
+
+def test_background_jobs_encode_decode_download_and_preview() -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\n" + os.urandom(64)
+    start_enc = client.post(
+        "/api/jobs/encode",
+        data={"mode": "file"},
+        files={"file": ("sprite.png", png_bytes, "image/png")},
+    )
+    assert start_enc.status_code == 202
+    enc_job = _wait_for_job(start_enc.json()["job_id"])
+    assert enc_job["status"] == "done"
+    assert enc_job["progress"] == 1.0
+    enc_res = enc_job["result"]
+    assert enc_res["pgn_filename"] == "sprite.pgn"
+    assert enc_res["download_url"].endswith("/download")
+
+    pgn_dl = client.get(enc_res["download_url"])
+    assert pgn_dl.status_code == 200
+    assert "attachment" in pgn_dl.headers["content-disposition"]
+
+    start_dec = client.post(
+        "/api/jobs/decode",
+        files={"pgn_file": ("sprite.pgn", pgn_dl.content, "text/plain")},
+    )
+    assert start_dec.status_code == 202
+    dec_job = _wait_for_job(start_dec.json()["job_id"])
+    assert dec_job["status"] == "done"
+    dec_res = dec_job["result"]
+    assert dec_res["is_image"] is True
+    assert dec_res["preview_url"].endswith("/preview")
+    assert dec_res["filename"] == "sprite.png"
+    assert dec_res["checksum_verified"] is True
+
+    preview = client.get(dec_res["preview_url"])
+    assert preview.status_code == 200
+    assert preview.headers["content-type"] == "image/png"
+    assert preview.content == png_bytes
+
+    file_dl = client.get(dec_res["download_url"])
+    assert file_dl.status_code == 200
+    assert file_dl.content == png_bytes
+
+
+def test_background_job_truncates_preview_and_omits_thousands_of_games() -> None:
+    payload = os.urandom(5000)  # > 20 games (~32 games)
+    start_enc = client.post(
+        "/api/jobs/encode",
+        data={"mode": "file"},
+        files={"file": ("many.bin", payload, "application/octet-stream")},
+    )
+    assert start_enc.status_code == 202
+    enc_job = _wait_for_job(start_enc.json()["job_id"], timeout_s=60.0)
+    assert enc_job["status"] == "done"
+    res = enc_job["result"]
+    assert res["stats"]["game_count"] > 20
+    assert res["pgn_truncated"] is True
+    assert len(res["pgn_preview"].encode("utf-8")) <= 4096
+    assert res["games"] == []
+    assert len(res["replays"]) == 20
+    assert res["replays_truncated"] is True
+
+    html = client.get("/").text
+    assert (
+        "Saving this many games to Chess.com by hand is practically impossible. "
+        "Use Download .pgn and decode that file."
+    ) in html
+    assert 'id="encode-progress-bar"' in html
+    assert 'id="encode-cancel"' in html
+    assert 'id="decode-progress-bar"' in html
+    assert 'id="decode-cancel"' in html
+
+
+def test_background_job_cancel_endpoint() -> None:
+    payload = os.urandom(16 * 1024)
+    start = client.post(
+        "/api/jobs/encode",
+        data={"mode": "file"},
+        files={"file": ("cancel-me.bin", payload, "application/octet-stream")},
+    )
+    assert start.status_code == 202
+    job_id = start.json()["job_id"]
+    cancel_res = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancel_res.status_code == 200
+    final = _wait_for_job(job_id, timeout_s=30.0)
+    assert final["status"] in ("cancelled", "done")
+
 
 
 

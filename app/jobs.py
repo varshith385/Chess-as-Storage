@@ -1,0 +1,408 @@
+"""Background job manager for long-running encode and decode requests."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+
+from chess_storage import ChessStorageError
+from chess_storage.envelope import (
+    DecryptionError,
+    PasswordRequiredError,
+    is_previewable_utf8,
+    unwrap_payload,
+    wrap_payload_with_info,
+)
+from chess_storage.packets import (
+    JobCancelledError,
+    decode_packet_file,
+    encode_to_packet_file,
+)
+
+MAX_JOBS_KEPT = 8
+JOB_TTL_SECONDS = 30 * 60
+MAX_CONCURRENT_JOBS = 2
+MAX_TEXT_PREVIEW_BYTES = 64 * 1024
+
+
+def detect_previewable_image_type(data: bytes) -> str | None:
+    """Detect PNG, JPEG, GIF, or WebP from file signatures (never SVG)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+@dataclass
+class JobState:
+    job_id: str
+    job_kind: str  # "encode" or "decode"
+    temp_dir: Path
+    status: str = "queued"  # queued | running | done | error | cancelled
+    progress: float = 0.0
+    completed_games: int = 0
+    total_games: int = 0
+    message: str = "Queued…"
+    error: str | None = None
+    error_code: str | None = None
+    result: dict[str, object] | None = None
+    output_path: Path | None = None
+    download_filename: str = "output.bin"
+    download_media_type: str = "application/octet-stream"
+    image_media_type: str | None = None
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "job_id": self.job_id,
+            "kind": self.job_kind,
+            "status": self.status,
+            "progress": round(min(1.0, max(0.0, self.progress)), 4),
+            "completed_games": self.completed_games,
+            "total_games": self.total_games,
+            "message": self.message,
+            "error": self.error,
+            "error_code": self.error_code,
+            "result": self.result if self.status == "done" else None,
+        }
+
+
+class JobManager:
+    """In-memory job registry storing large outputs on temporary disk files."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, JobState] = {}
+        self._job_semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
+
+    def _cleanup_dir(self, path: Path) -> None:
+        shutil.rmtree(path, ignore_errors=True)
+
+    def _prune_locked(self) -> None:
+        now = time.time()
+        expired = [
+            jid
+            for jid, job in self._jobs.items()
+            if job.finished_at is not None and (now - job.finished_at) > JOB_TTL_SECONDS
+        ]
+        for jid in expired:
+            job = self._jobs.pop(jid)
+            self._cleanup_dir(job.temp_dir)
+
+        finished = sorted(
+            (job for job in self._jobs.values() if job.finished_at is not None),
+            key=lambda j: j.finished_at or 0.0,
+        )
+        while len(self._jobs) > MAX_JOBS_KEPT and finished:
+            oldest = finished.pop(0)
+            self._jobs.pop(oldest.job_id, None)
+            self._cleanup_dir(oldest.temp_dir)
+
+    def create_job(self, job_kind: str) -> JobState:
+        job_id = uuid.uuid4().hex
+        temp_dir = Path(tempfile.mkdtemp(prefix=f"chess-storage-{job_kind}-"))
+        job = JobState(job_id=job_id, job_kind=job_kind, temp_dir=temp_dir)
+        with self._lock:
+            self._prune_locked()
+            self._jobs[job_id] = job
+        return job
+
+    def get(self, job_id: str) -> JobState | None:
+        with self._lock:
+            self._prune_locked()
+            return self._jobs.get(job_id)
+
+    def cancel(self, job_id: str) -> JobState | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            job.cancel_event.set()
+            if job.status in ("queued", "running"):
+                job.message = "Cancelling…"
+            return job
+
+    def start_encode_job(
+        self,
+        job: JobState,
+        *,
+        mode: str,
+        filename: str,
+        pgn_filename: str,
+        content_type: str,
+        input_path: Path,
+        original_size: int,
+        password: str | None,
+    ) -> None:
+        def runner() -> None:
+            acquired = False
+            try:
+                while not acquired:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    acquired = self._job_semaphore.acquire(timeout=0.2)
+
+                with self._lock:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    job.status = "running"
+                    job.message = "Preparing data (compressing / encrypting)…"
+
+                raw = input_path.read_bytes()
+                input_path.unlink(missing_ok=True)
+
+                wrapped = wrap_payload_with_info(
+                    kind=mode,
+                    filename=filename,
+                    content_type=content_type,
+                    data=raw,
+                    password=password,
+                )
+                del raw
+
+                output_path = job.temp_dir / "encoded.pgn"
+
+                def on_progress(done: int, total: int) -> None:
+                    with self._lock:
+                        if job.cancel_event.is_set():
+                            return
+                        job.completed_games = done
+                        job.total_games = total
+                        job.progress = done / total if total > 0 else 0.0
+                        job.message = f"Encoding game {done:,} / {total:,}…"
+
+                res = encode_to_packet_file(
+                    wrapped.bytes_data,
+                    output_path,
+                    progress_cb=on_progress,
+                    cancel_event=job.cancel_event,
+                )
+
+                ratio = (
+                    round(res.pgn_size / original_size, 2)
+                    if original_size > 0
+                    else None
+                )
+                with self._lock:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    job.output_path = output_path
+                    job.download_filename = pgn_filename
+                    job.download_media_type = "application/x-chess-pgn; charset=utf-8"
+                    job.status = "done"
+                    job.progress = 1.0
+                    job.completed_games = res.game_count
+                    job.total_games = res.game_count
+                    job.message = "Encoding complete."
+                    job.finished_at = time.time()
+                    job.result = {
+                        "file_id": res.file_id,
+                        "filename": filename,
+                        "pgn_filename": pgn_filename,
+                        "content_type": content_type,
+                        "kind": mode,
+                        "compressed": wrapped.compressed,
+                        "encrypted": wrapped.encrypted,
+                        "sha256": wrapped.sha256,
+                        "stored_size": wrapped.stored_size,
+                        "pgn_preview": res.pgn_preview,
+                        "pgn_truncated": res.pgn_truncated,
+                        "games": res.games,
+                        "replays": res.replays,
+                        "replays_truncated": res.replays_truncated,
+                        "download_url": f"/api/jobs/{job.job_id}/download",
+                        "stats": {
+                            "original_size": original_size,
+                            "pgn_size": res.pgn_size,
+                            "expansion_ratio": ratio,
+                            "move_count": res.move_count,
+                            "full_moves": res.full_moves,
+                            "game_count": res.game_count,
+                        },
+                    }
+            except JobCancelledError:
+                with self._lock:
+                    job.status = "cancelled"
+                    job.message = "Encoding cancelled."
+                    job.error = None
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except ChessStorageError as exc:
+                with self._lock:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.message = "Encoding failed."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except Exception:
+                with self._lock:
+                    job.status = "error"
+                    job.error = "Something went wrong while encoding your data."
+                    job.message = "Encoding failed."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            finally:
+                if acquired:
+                    self._job_semaphore.release()
+
+        thread = threading.Thread(target=runner, daemon=True)
+        thread.start()
+
+    def start_decode_job(
+        self,
+        job: JobState,
+        *,
+        pgn_path: Path,
+        pgn_size: int,
+        password: str | None,
+    ) -> None:
+        def runner() -> None:
+            acquired = False
+            try:
+                while not acquired:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    acquired = self._job_semaphore.acquire(timeout=0.2)
+
+                with self._lock:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    job.status = "running"
+                    job.message = "Checking PGN and decoding games…"
+
+                def on_progress(done: int, total: int) -> None:
+                    with self._lock:
+                        if job.cancel_event.is_set():
+                            return
+                        job.completed_games = done
+                        job.total_games = total
+                        job.progress = min(0.95, (done / total) * 0.95) if total > 0 else 0.0
+                        job.message = f"Decoding game {done:,} / {total:,}…"
+
+                res = decode_packet_file(
+                    pgn_path,
+                    progress_cb=on_progress,
+                    cancel_event=job.cancel_event,
+                )
+                pgn_path.unlink(missing_ok=True)
+
+                with self._lock:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    job.message = "Unwrapping, verifying checksum / decrypting…"
+                    job.progress = 0.97
+
+                envelope = unwrap_payload(res.decoded_bytes, password=password)
+                output_path = job.temp_dir / "decoded.bin"
+                output_path.write_bytes(envelope.data)
+
+                image_media_type = detect_previewable_image_type(envelope.data)
+                is_image = image_media_type is not None
+                is_text = (
+                    (not is_image)
+                    and len(envelope.data) <= MAX_TEXT_PREVIEW_BYTES
+                    and is_previewable_utf8(envelope.data)
+                )
+                text_preview = envelope.data.decode("utf-8") if is_text else None
+                orig_size = len(envelope.data)
+                ratio = round(pgn_size / orig_size, 2) if orig_size > 0 else None
+
+                with self._lock:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Job cancelled.")
+                    job.output_path = output_path
+                    job.download_filename = envelope.filename
+                    job.download_media_type = envelope.content_type
+                    job.image_media_type = image_media_type
+                    job.status = "done"
+                    job.progress = 1.0
+                    job.completed_games = res.game_count
+                    job.total_games = res.game_count
+                    job.message = "Decoding complete."
+                    job.finished_at = time.time()
+                    job.result = {
+                        "kind": envelope.kind,
+                        "filename": envelope.filename,
+                        "content_type": envelope.content_type,
+                        "has_envelope": envelope.has_envelope,
+                        "compressed": envelope.compressed,
+                        "encrypted": envelope.encrypted,
+                        "checksum_verified": envelope.checksum_verified,
+                        "sha256": envelope.sha256,
+                        "file_id": res.packet_info.file_id if res.packet_info else None,
+                        "reordered": res.packet_info.reordered if res.packet_info else False,
+                        "stored_size": envelope.stored_size,
+                        "envelope_version": envelope.envelope_version,
+                        "is_image": is_image,
+                        "image_media_type": image_media_type,
+                        "is_text": is_text,
+                        "text_preview": text_preview,
+                        "download_url": f"/api/jobs/{job.job_id}/download",
+                        "preview_url": f"/api/jobs/{job.job_id}/preview" if is_image else None,
+                        "stats": {
+                            "original_size": orig_size,
+                            "pgn_size": pgn_size,
+                            "expansion_ratio": ratio,
+                            "move_count": res.move_count,
+                            "full_moves": res.full_moves,
+                            "game_count": res.game_count,
+                        },
+                    }
+            except JobCancelledError:
+                with self._lock:
+                    job.status = "cancelled"
+                    job.message = "Decoding cancelled."
+                    job.error = None
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except PasswordRequiredError as exc:
+                with self._lock:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.error_code = "password_required"
+                    job.message = "Password required."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except DecryptionError as exc:
+                with self._lock:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.error_code = "wrong_password"
+                    job.message = "Decryption failed."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except ChessStorageError as exc:
+                with self._lock:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.message = "Decoding failed."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            except Exception:
+                with self._lock:
+                    job.status = "error"
+                    job.error = "Something went wrong while decoding your PGN."
+                    job.message = "Decoding failed."
+                    job.finished_at = time.time()
+                self._cleanup_dir(job.temp_dir)
+            finally:
+                if acquired:
+                    self._job_semaphore.release()
+
+        thread = threading.Thread(target=runner, daemon=True)
+        thread.start()
+
+
+job_manager = JobManager()

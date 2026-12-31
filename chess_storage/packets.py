@@ -3,25 +3,33 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 import io
 import math
 import os
+from pathlib import Path
+import threading
+
+import chess.pgn
 
 from .codec import (
     CorruptedPGNError,
     IncompletePGNError,
-    _validate_pgn_syntax,
+    _validate_pgn_lines,
     decode_pgn,
-    encode_bytes_single_game,
+    decode_single_game_obj,
+    encode_bytes_single_game_with_stats,
     read_game_silent,
 )
 
-# CHP1 (12-byte header) is kept read-only for backward compatibility.
-# CHP2 adds a 1-byte per-game attempt nonce so a rare early checkmate/draw
-# only retries that single game instead of re-encoding every game in the file.
+# CHP1 (12B) and CHP2 (13B, attempt after total_games) stay read-only for backward compat.
+# CHP3 places the 1-byte attempt nonce immediately after the magic bytes so every
+# retry diverges in the opening instead of repeating an early mate caused by file_id.
 LEGACY_PACKET_MAGIC = b"CHP1"
-PACKET_MAGIC = b"CHP2"
+LEGACY_V2_PACKET_MAGIC = b"CHP2"
+PACKET_MAGIC = b"CHP3"
 _FILE_ID_BYTES = 4
 _INDEX_BYTES = 2
 _TOTAL_BYTES = 2
@@ -29,11 +37,19 @@ _ATTEMPT_BYTES = 1
 _LEGACY_HEADER_BYTES = len(LEGACY_PACKET_MAGIC) + _FILE_ID_BYTES + _INDEX_BYTES + _TOTAL_BYTES
 PACKET_HEADER_BYTES = _LEGACY_HEADER_BYTES + _ATTEMPT_BYTES
 
-# Typical random games fit ~200+ bytes; 160 keeps almost every game in 1–2 attempts.
-DEFAULT_TARGET_CHUNK_BYTES = 160
+# 128 B/game fits reliably on attempt 0–1 (avoids full-file split retries).
+DEFAULT_TARGET_CHUNK_BYTES = 128
 _MAX_GAMES = (1 << (_TOTAL_BYTES * 8)) - 1
 _MAX_ATTEMPTS_PER_GAME = 256
 _MAX_SPLIT_RETRIES = 16
+_PARALLEL_THRESHOLD_GAMES = 24
+_BATCH_SIZE = 64
+_PREVIEW_MAX_BYTES = 4096
+_MAX_REPLAY_GAMES = 20
+
+
+class JobCancelledError(RuntimeError):
+    """Raised internally when a background encode/decode job is cancelled."""
 
 
 @dataclass(frozen=True)
@@ -45,11 +61,44 @@ class PacketDecodeInfo:
 
 
 @dataclass(frozen=True)
+class StreamEncodeResult:
+    file_id: str
+    game_count: int
+    move_count: int
+    full_moves: int
+    pgn_size: int
+    pgn_preview: str
+    pgn_truncated: bool
+    games: list[str]
+    replays: list[dict[str, object]]
+    replays_truncated: bool
+
+
+@dataclass(frozen=True)
+class StreamDecodeResult:
+    decoded_bytes: bytes
+    packet_info: PacketDecodeInfo | None
+    game_count: int
+    move_count: int
+    full_moves: int
+
+
+@dataclass(frozen=True)
 class _ParsedPacket:
     file_id: str
     game_index: int
     total_games: int
     chunk: bytes
+
+
+def _worker_count() -> int:
+    cpus = os.cpu_count() or 2
+    return max(2, min(12, cpus - 2))
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Job was cancelled.")
 
 
 def _split_even(data: bytes, parts: int) -> list[bytes]:
@@ -67,13 +116,20 @@ def _split_even(data: bytes, parts: int) -> list[bytes]:
 
 def _parse_packet(raw: bytes) -> _ParsedPacket | None:
     if raw.startswith(PACKET_MAGIC) and len(raw) >= PACKET_HEADER_BYTES:
+        # CHP3 layout: magic(4) + attempt(1) + file_id(4) + game_index(2) + total_games(2)
+        offset = len(PACKET_MAGIC) + _ATTEMPT_BYTES
+        header_len = PACKET_HEADER_BYTES
+    elif raw.startswith(LEGACY_V2_PACKET_MAGIC) and len(raw) >= PACKET_HEADER_BYTES:
+        # CHP2 layout: magic(4) + file_id(4) + game_index(2) + total_games(2) + attempt(1)
+        offset = len(LEGACY_V2_PACKET_MAGIC)
         header_len = PACKET_HEADER_BYTES
     elif raw.startswith(LEGACY_PACKET_MAGIC) and len(raw) >= _LEGACY_HEADER_BYTES:
+        # CHP1 layout: magic(4) + file_id(4) + game_index(2) + total_games(2)
+        offset = len(LEGACY_PACKET_MAGIC)
         header_len = _LEGACY_HEADER_BYTES
     else:
         return None
 
-    offset = len(PACKET_MAGIC)
     file_id = raw[offset : offset + _FILE_ID_BYTES].hex()
     offset += _FILE_ID_BYTES
     game_index = int.from_bytes(raw[offset : offset + _INDEX_BYTES], "big")
@@ -90,45 +146,147 @@ def _parse_packet(raw: bytes) -> _ParsedPacket | None:
     )
 
 
-def _split_pgn_blocks(pgn_text: str) -> list[str]:
-    stream = io.StringIO(pgn_text)
-    blocks: list[str] = []
-    game_number = 0
-    while (game := read_game_silent(stream)) is not None:
-        game_number += 1
-        if game.errors:
-            raise CorruptedPGNError(
-                f"Damaged PGN in game {game_number}: {game.errors[0]}"
-            )
-        blocks.append(str(game))
-    return blocks
-
-
 def _encode_single_chunk(
     fid: bytes, game_index: int, total_games: int, chunk: bytes
-) -> str | None:
-    prefix = (
-        PACKET_MAGIC
-        + fid
+) -> tuple[str, int, int] | None:
+    tail = (
+        fid
         + game_index.to_bytes(_INDEX_BYTES, "big")
         + total_games.to_bytes(_TOTAL_BYTES, "big")
+        + chunk
     )
     for attempt in range(_MAX_ATTEMPTS_PER_GAME):
-        packet = prefix + attempt.to_bytes(_ATTEMPT_BYTES, "big") + chunk
-        single_pgn = encode_bytes_single_game(packet)
-        if single_pgn is not None:
-            # Set Round header for readability only; decoder reads game_index from moves.
-            return single_pgn.replace('[Round "1"]', f'[Round "{game_index}"]', 1)
+        packet = PACKET_MAGIC + attempt.to_bytes(_ATTEMPT_BYTES, "big") + tail
+        res = encode_bytes_single_game_with_stats(packet, round_number=game_index)
+        if res is not None:
+            single_pgn, plies = res
+            return single_pgn, plies, (plies + 1) // 2
     return None
 
 
-def encode_to_packet_pgn(
+def _decode_block_batch(
+    items: list[tuple[int, str]]
+) -> list[tuple[int, bytes | None, int, int, str | None]]:
+    """Top-level worker for parallel decoding of standalone game PGN blocks."""
+    results: list[tuple[int, bytes | None, int, int, str | None]] = []
+    for game_number, block_text in items:
+        game = read_game_silent(io.StringIO(block_text))
+        if game is None:
+            results.append((game_number, None, 0, 0, f"Game {game_number} could not be parsed."))
+            continue
+        if game.errors:
+            results.append((game_number, None, 0, 0, f"Damaged PGN in game {game_number}: {game.errors[0]}"))
+            continue
+        plies = sum(1 for _ in game.mainline_moves())
+        full_moves = (plies + 1) // 2
+        try:
+            raw = decode_single_game_obj(game, game_number=game_number)
+        except (IncompletePGNError, CorruptedPGNError) as exc:
+            results.append((
+                game_number,
+                None,
+                plies,
+                full_moves,
+                f"Game {game_number} is damaged or does not match the multi-game format: {exc}",
+            ))
+            continue
+        results.append((game_number, raw, plies, full_moves, None))
+    return results
+
+
+def _iter_pgn_game_blocks(handle: io.TextIOBase):
+    """Yield raw PGN text blocks separated by blank lines outside comments."""
+    lines: list[str] = []
+    in_header = False
+    saw_movetext = False
+    in_comment = False
+
+    for line in handle:
+        stripped = line.strip()
+        if not in_comment and not stripped:
+            if saw_movetext:
+                yield "".join(lines)
+                lines = []
+                in_header = False
+                saw_movetext = False
+            elif lines:
+                lines.append(line)
+            continue
+
+        if not in_comment and stripped.startswith("[") and not saw_movetext:
+            in_header = True
+        elif not in_comment and not stripped.startswith(("%", ";")):
+            saw_movetext = True
+
+        # Track multiline {} comments without scanning inside quotes of headers.
+        if not (in_header and not saw_movetext):
+            pos = 0
+            while pos < len(line):
+                if in_comment:
+                    close = line.find("}", pos)
+                    if close == -1:
+                        break
+                    in_comment = False
+                    pos = close + 1
+                else:
+                    semi = line.find(";", pos)
+                    brace = line.find("{", pos)
+                    if semi != -1 and (brace == -1 or semi < brace):
+                        break
+                    if brace == -1:
+                        break
+                    in_comment = True
+                    pos = brace + 1
+
+        lines.append(line)
+
+    if lines and any(l.strip() for l in lines):
+        yield "".join(lines)
+
+
+def _encode_chunk_batch(
+    args: tuple[bytes, int, list[tuple[int, bytes]]]
+) -> tuple[int, list[tuple[int, str, int, int]] | None]:
+    """Top-level worker function for ProcessPoolExecutor (picklable on Windows)."""
+    fid, total_games, items = args
+    results: list[tuple[int, str, int, int]] = []
+    for game_index, chunk in items:
+        encoded = _encode_single_chunk(fid, game_index, total_games, chunk)
+        if encoded is None:
+            return items[0][0], None
+        single_pgn, plies, full_moves = encoded
+        results.append((game_index, single_pgn, plies, full_moves))
+    return items[0][0], results
+
+
+def _build_replay_from_pgn(game_pgn: str, game_number: int) -> dict[str, object] | None:
+    game = read_game_silent(io.StringIO(game_pgn))
+    if game is None:
+        return None
+    board = game.board()
+    initial_fen = board.board_fen()
+    moves: list[dict[str, str]] = []
+    for move in game.mainline_moves():
+        san = board.san(move)
+        uci = move.uci()
+        board.push(move)
+        moves.append({"san": san, "uci": uci, "fen": board.board_fen()})
+    return {
+        "game_number": game_number,
+        "result": game.headers.get("Result", "*"),
+        "initial_fen": initial_fen,
+        "moves": moves,
+    }
+
+
+def _encode_all_games(
     envelope_bytes: bytes,
     *,
     file_id: bytes | None = None,
     target_chunk_bytes: int = DEFAULT_TARGET_CHUNK_BYTES,
-) -> tuple[str, list[str], str]:
-    """Split envelope bytes into self-contained single-game CHP2 PGNs in O(N) time."""
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[bytes, list[tuple[str, int, int]]]:
     if file_id is None:
         fid = os.urandom(_FILE_ID_BYTES)
     elif len(file_id) == _FILE_ID_BYTES:
@@ -139,68 +297,298 @@ def encode_to_packet_pgn(
     total_games = max(1, math.ceil(len(envelope_bytes) / max(1, target_chunk_bytes)))
 
     for _ in range(_MAX_SPLIT_RETRIES):
+        _check_cancel(cancel_event)
         if total_games > _MAX_GAMES:
             raise CorruptedPGNError("Payload requires too many games to encode.")
 
         chunks = _split_even(envelope_bytes, total_games)
-        game_pgns: list[str] = []
-        failed_chunk = False
+        indexed_items = list(enumerate(chunks, start=1))
+        encoded_by_index: dict[int, tuple[str, int, int]] = {}
+        failed = False
 
-        for game_index, chunk in enumerate(chunks, start=1):
-            single_pgn = _encode_single_chunk(fid, game_index, total_games, chunk)
-            if single_pgn is None:
-                failed_chunk = True
-                break
-            game_pgns.append(single_pgn)
+        if total_games < _PARALLEL_THRESHOLD_GAMES:
+            for done, (game_index, chunk) in enumerate(indexed_items, start=1):
+                _check_cancel(cancel_event)
+                res = _encode_single_chunk(fid, game_index, total_games, chunk)
+                if res is None:
+                    failed = True
+                    break
+                encoded_by_index[game_index] = res
+                if progress_cb is not None:
+                    progress_cb(done, total_games)
+        else:
+            batches = [
+                (fid, total_games, indexed_items[i : i + _BATCH_SIZE])
+                for i in range(0, total_games, _BATCH_SIZE)
+            ]
+            completed = 0
+            executor = ProcessPoolExecutor(max_workers=_worker_count())
+            try:
+                futures = {executor.submit(_encode_chunk_batch, b) for b in batches}
+                while futures:
+                    _check_cancel(cancel_event)
+                    done_set, futures = wait(
+                        futures, timeout=0.25, return_when=FIRST_COMPLETED
+                    )
+                    for fut in done_set:
+                        _, batch_results = fut.result()
+                        if batch_results is None:
+                            failed = True
+                            break
+                        for game_index, single_pgn, plies, full_moves in batch_results:
+                            encoded_by_index[game_index] = (single_pgn, plies, full_moves)
+                        completed += len(batch_results)
+                        if progress_cb is not None:
+                            progress_cb(completed, total_games)
+                    if failed:
+                        break
+            finally:
+                # Cancel queued batches immediately on failure or user cancellation.
+                executor.shutdown(wait=not (failed or (cancel_event and cancel_event.is_set())), cancel_futures=True)
 
-        if not failed_chunk:
-            return "\n\n".join(game_pgns) + "\n", game_pgns, fid.hex()
+        if not failed:
+            ordered = [encoded_by_index[i] for i in range(1, total_games + 1)]
+            return fid, ordered
 
-        # Fallback only if all 256 per-game attempts overflowed: shrink chunks slightly.
         total_games = max(total_games + 1, math.ceil(total_games * 1.25))
 
     raise CorruptedPGNError("Could not pack payload into single-game packets.")
 
 
-def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
-    """Decode CHP2/CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
-    if not isinstance(pgn_text, str):
-        raise TypeError(f"Expected PGN text as str, got {type(pgn_text).__name__}.")
-    if not pgn_text.strip():
-        raise IncompletePGNError("PGN text is empty.")
+def encode_to_packet_pgn(
+    envelope_bytes: bytes,
+    *,
+    file_id: bytes | None = None,
+    target_chunk_bytes: int = DEFAULT_TARGET_CHUNK_BYTES,
+) -> tuple[str, list[str], str]:
+    """Split envelope bytes into self-contained single-game CHP2 PGNs."""
+    fid, ordered = _encode_all_games(
+        envelope_bytes, file_id=file_id, target_chunk_bytes=target_chunk_bytes
+    )
+    game_pgns = [entry[0] for entry in ordered]
+    return "\n\n".join(game_pgns) + "\n", game_pgns, fid.hex()
 
-    _validate_pgn_syntax(pgn_text)
-    blocks = _split_pgn_blocks(pgn_text)
-    if not blocks:
+
+def encode_to_packet_file(
+    envelope_bytes: bytes,
+    out_path: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> StreamEncodeResult:
+    """Stream encoded CHP2 games directly to out_path and return compact UI metadata."""
+    fid, ordered = _encode_all_games(
+        envelope_bytes, progress_cb=progress_cb, cancel_event=cancel_event
+    )
+
+    total_games = len(ordered)
+    total_plies = 0
+    total_full_moves = 0
+    pgn_size = 0
+    preview_chunks: list[str] = []
+    preview_bytes = 0
+    replays: list[dict[str, object]] = []
+    small_games: list[str] = []
+
+    with out_path.open("w", encoding="utf-8", newline="\n") as handle:
+        for idx, (game_pgn, plies, full_moves) in enumerate(ordered, start=1):
+            sep = "\n\n" if idx > 1 else ""
+            chunk_text = f"{sep}{game_pgn}"
+            handle.write(chunk_text)
+            pgn_size += len(chunk_text.encode("utf-8"))
+            total_plies += plies
+            total_full_moves += full_moves
+
+            if preview_bytes < _PREVIEW_MAX_BYTES:
+                remaining = _PREVIEW_MAX_BYTES - preview_bytes
+                piece = chunk_text[:remaining]
+                preview_chunks.append(piece)
+                preview_bytes += len(piece.encode("utf-8"))
+
+            if total_games <= _MAX_REPLAY_GAMES:
+                small_games.append(game_pgn)
+            if idx <= _MAX_REPLAY_GAMES:
+                replay = _build_replay_from_pgn(game_pgn, idx)
+                if replay is not None:
+                    replays.append(replay)
+
+        handle.write("\n")
+        pgn_size += 1
+
+    pgn_preview = "".join(preview_chunks)
+    if pgn_size > len(pgn_preview.encode("utf-8")):
+        pgn_truncated = True
+    else:
+        pgn_preview = pgn_preview + "\n"
+        pgn_truncated = False
+
+    return StreamEncodeResult(
+        file_id=fid.hex(),
+        game_count=total_games,
+        move_count=total_plies,
+        full_moves=total_full_moves,
+        pgn_size=pgn_size,
+        pgn_preview=pgn_preview,
+        pgn_truncated=pgn_truncated,
+        games=small_games,
+        replays=replays,
+        replays_truncated=total_games > _MAX_REPLAY_GAMES,
+    )
+
+
+def _decode_packet_stream(
+    handle: io.TextIOBase,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> StreamDecodeResult:
+    """Single-pass streaming decoder supporting CHP2/CHP1 packets and legacy PGNs."""
+    # Validate syntax line-by-line in O(1) memory before parsing games.
+    handle.seek(0)
+    _validate_pgn_lines(handle)
+
+    handle.seek(0)
+    first_game = read_game_silent(handle)
+    if first_game is None:
         raise IncompletePGNError("PGN contains no chess moves to decode.")
+    if first_game.errors:
+        raise CorruptedPGNError(f"Damaged PGN in game 1: {first_game.errors[0]}")
 
-    # Probe the first game: legacy continuous multi-game PGNs fail single-game
-    # decoding with IncompletePGNError, signaling us to fall back cleanly.
+    first_plies = sum(1 for _ in first_game.mainline_moves())
+    first_full = (first_plies + 1) // 2
+
+    # Probe game 1: legacy continuous multi-game PGNs fail single-game decoding
+    # with IncompletePGNError, signaling us to fall back cleanly.
     try:
-        first_raw = decode_pgn(blocks[0])
+        first_raw = decode_single_game_obj(first_game, game_number=1)
     except IncompletePGNError:
-        return decode_pgn(pgn_text), None
+        handle.seek(0)
+        legacy_text = handle.read()
+        legacy_bytes = decode_pgn(legacy_text)
+        g_count, m_count, f_count = _count_stats_stream(io.StringIO(legacy_text))
+        return StreamDecodeResult(
+            decoded_bytes=legacy_bytes,
+            packet_info=None,
+            game_count=g_count,
+            move_count=m_count,
+            full_moves=f_count,
+        )
 
     first_packet = _parse_packet(first_raw)
     if first_packet is None:
-        return decode_pgn(pgn_text), None
+        handle.seek(0)
+        legacy_text = handle.read()
+        legacy_bytes = decode_pgn(legacy_text)
+        g_count, m_count, f_count = _count_stats_stream(io.StringIO(legacy_text))
+        return StreamDecodeResult(
+            decoded_bytes=legacy_bytes,
+            packet_info=None,
+            game_count=g_count,
+            move_count=m_count,
+            full_moves=f_count,
+        )
 
-    packets_with_pos: list[tuple[int, _ParsedPacket]] = [(1, first_packet)]
+    packets: list[_ParsedPacket] = [first_packet]
     non_packet_positions: list[int] = []
+    game_count = 1
+    total_plies = first_plies
+    total_full_moves = first_full
 
-    for pos, block in enumerate(blocks[1:], start=2):
-        try:
-            raw = decode_pgn(block)
-        except (IncompletePGNError, CorruptedPGNError) as exc:
-            raise CorruptedPGNError(
-                f"Game {pos} is damaged or does not match the multi-game format: {exc}"
-            ) from exc
+    if progress_cb is not None:
+        progress_cb(1, first_packet.total_games)
 
-        parsed = _parse_packet(raw)
-        if parsed is None:
-            non_packet_positions.append(pos)
-        else:
-            packets_with_pos.append((pos, parsed))
+    if first_packet.total_games >= _PARALLEL_THRESHOLD_GAMES:
+        # Parallel decode path for large multi-game CHP2/CHP1 files.
+        remaining_blocks: list[tuple[int, str]] = []
+        block_iter = _iter_pgn_game_blocks(handle)
+        game_idx = 1
+        batch: list[tuple[int, str]] = []
+        batches: list[list[tuple[int, str]]] = []
+        for raw_block in block_iter:
+            _check_cancel(cancel_event)
+            if not raw_block.strip():
+                continue
+            game_idx += 1
+            batch.append((game_idx, raw_block))
+            if len(batch) >= _BATCH_SIZE:
+                batches.append(batch)
+                batch = []
+        if batch:
+            batches.append(batch)
+
+        game_count = game_idx
+        est_total = max(first_packet.total_games, game_count)
+        completed = 1
+
+        if batches:
+            executor = ProcessPoolExecutor(max_workers=_worker_count())
+            error_msg: str | None = None
+            try:
+                futures = {executor.submit(_decode_block_batch, b) for b in batches}
+                while futures:
+                    _check_cancel(cancel_event)
+                    done_set, futures = wait(
+                        futures, timeout=0.25, return_when=FIRST_COMPLETED
+                    )
+                    for fut in done_set:
+                        for gnum, raw, plies, full_moves, err in fut.result():
+                            if err is not None:
+                                error_msg = err
+                                break
+                            total_plies += plies
+                            total_full_moves += full_moves
+                            parsed = _parse_packet(raw) if raw is not None else None
+                            if parsed is None:
+                                non_packet_positions.append(gnum)
+                            else:
+                                packets.append(parsed)
+                            completed += 1
+                        if error_msg is not None:
+                            break
+                        if progress_cb is not None:
+                            progress_cb(completed, est_total)
+                    if error_msg is not None:
+                        break
+            finally:
+                executor.shutdown(
+                    wait=not (error_msg is not None or (cancel_event and cancel_event.is_set())),
+                    cancel_futures=True,
+                )
+            if error_msg is not None:
+                raise CorruptedPGNError(error_msg)
+    else:
+        while True:
+            _check_cancel(cancel_event)
+            game = read_game_silent(handle)
+            if game is None:
+                break
+            game_count += 1
+            if game.errors:
+                raise CorruptedPGNError(
+                    f"Damaged PGN in game {game_count}: {game.errors[0]}"
+                )
+
+            plies = sum(1 for _ in game.mainline_moves())
+            total_plies += plies
+            total_full_moves += (plies + 1) // 2
+
+            try:
+                raw = decode_single_game_obj(game, game_number=game_count)
+            except (IncompletePGNError, CorruptedPGNError) as exc:
+                raise CorruptedPGNError(
+                    f"Game {game_count} is damaged or does not match the multi-game format: {exc}"
+                ) from exc
+
+            parsed = _parse_packet(raw)
+            if parsed is None:
+                non_packet_positions.append(game_count)
+            else:
+                packets.append(parsed)
+
+            if progress_cb is not None and (
+                game_count % 16 == 0 or game_count >= first_packet.total_games
+            ):
+                progress_cb(game_count, max(first_packet.total_games, game_count))
 
     if non_packet_positions:
         bad_list = ", ".join(str(p) for p in non_packet_positions)
@@ -209,7 +597,7 @@ def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
         )
 
     by_file: dict[str, list[_ParsedPacket]] = defaultdict(list)
-    for _, packet in packets_with_pos:
+    for packet in packets:
         by_file[packet.file_id].append(packet)
 
     if len(by_file) > 1:
@@ -223,8 +611,8 @@ def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
             + ". Please paste games from only one file."
         )
 
-    file_id_hex, packets = next(iter(by_file.items()))
-    totals = {p.total_games for p in packets}
+    file_id_hex, file_packets = next(iter(by_file.items()))
+    totals = {p.total_games for p in file_packets}
     if len(totals) > 1:
         raise CorruptedPGNError(
             f"Conflicting total game counts for file ID {file_id_hex}: {sorted(totals)}."
@@ -233,7 +621,7 @@ def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
 
     by_index: dict[int, bytes] = {}
     received_order: list[int] = []
-    for packet in packets:
+    for packet in file_packets:
         existing = by_index.get(packet.game_index)
         if existing is not None:
             if existing != packet.chunk:
@@ -258,4 +646,46 @@ def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
         received_order=received_order,
         reordered=received_order != list(range(1, total_games + 1)),
     )
-    return assembled, info
+    return StreamDecodeResult(
+        decoded_bytes=assembled,
+        packet_info=info,
+        game_count=game_count,
+        move_count=total_plies,
+        full_moves=total_full_moves,
+    )
+
+
+def _count_stats_stream(handle: io.TextIOBase) -> tuple[int, int, int]:
+    game_count = 0
+    move_count = 0
+    full_moves = 0
+    while (game := read_game_silent(handle)) is not None:
+        game_count += 1
+        plies = sum(1 for _ in game.mainline_moves())
+        move_count += plies
+        full_moves += (plies + 1) // 2
+    return game_count, move_count, full_moves
+
+
+def decode_packet_file(
+    pgn_path: Path,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> StreamDecodeResult:
+    """Decode a PGN file on disk in a single streaming pass with progress/cancel."""
+    with pgn_path.open("r", encoding="utf-8-sig") as handle:
+        return _decode_packet_stream(
+            handle, progress_cb=progress_cb, cancel_event=cancel_event
+        )
+
+
+def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
+    """Decode CHP2/CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
+    if not isinstance(pgn_text, str):
+        raise TypeError(f"Expected PGN text as str, got {type(pgn_text).__name__}.")
+    if not pgn_text.strip():
+        raise IncompletePGNError("PGN text is empty.")
+
+    res = _decode_packet_stream(io.StringIO(pgn_text))
+    return res.decoded_bytes, res.packet_info

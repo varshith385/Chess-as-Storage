@@ -88,6 +88,14 @@
           </div>
         </form>
 
+        <div id="encode-progress" class="progress-box hidden" role="status" aria-live="polite">
+          <div class="progress-top">
+            <span id="encode-progress-text">Starting…</span>
+            <button id="encode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          </div>
+          <progress id="encode-progress-bar" max="100" value="0"></progress>
+        </div>
+
         <div id="encode-error" class="alert alert-error hidden" role="alert"></div>
 
         <div id="encode-result" class="result hidden">
@@ -98,6 +106,10 @@
               <button id="save-chesscom" class="btn btn-secondary" type="button">Save to Chess.com</button>
               <button id="download-pgn" class="btn btn-primary" type="button">Download .pgn</button>
             </div>
+          </div>
+
+          <div id="many-games-disclaimer" class="alert alert-info hidden" role="note">
+            Saving this many games to Chess.com by hand is practically impossible. Use Download .pgn and decode that file.
           </div>
 
           <div id="chesscom-steps" class="alert alert-info chesscom-steps hidden" role="status">
@@ -161,6 +173,7 @@
             </div>
           </div>
 
+          <p id="encode-preview-note" class="hint preview-note hidden"></p>
           <pre id="encode-pgn-preview" class="code-box" tabindex="0"></pre>
         </div>
       </section>
@@ -209,6 +222,14 @@
             <button id="decode-clear" class="btn btn-ghost" type="button">Clear</button>
           </div>
         </form>
+
+        <div id="decode-progress" class="progress-box hidden" role="status" aria-live="polite">
+          <div class="progress-top">
+            <span id="decode-progress-text">Starting…</span>
+            <button id="decode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          </div>
+          <progress id="decode-progress-bar" max="100" value="0"></progress>
+        </div>
 
         <div id="decode-error" class="alert alert-error hidden" role="alert"></div>
 

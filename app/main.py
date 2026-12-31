@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import io
 import logging
 from pathlib import Path
@@ -16,6 +17,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.jobs import (
+    MAX_TEXT_PREVIEW_BYTES,
+    detect_previewable_image_type,
+    job_manager,
+)
 from chess_storage import ChessStorageError
 from chess_storage.codec import read_game_silent
 from chess_storage.envelope import (
@@ -33,13 +39,13 @@ from chess_storage.packets import decode_packet_pgn, encode_to_packet_pgn
 
 logger = logging.getLogger(__name__)
 
-# ~15.5x expansion and ~0.16s/KB in pure Python: 64 KB keeps requests responsive.
-MAX_UPLOAD_BYTES = 64 * 1024
-# Headroom above ~1 MB PGN for comments/headers added externally.
-MAX_PGN_BYTES = 2 * 1024 * 1024
+# 3 MB max upload (~16.25x worst-case -> ~51-56 MB PGN).
+MAX_UPLOAD_BYTES = 3 * 1024 * 1024
+# Bounded headroom above worst-case 3 MB PGN for comments/headers added externally.
+MAX_PGN_BYTES = 96 * 1024 * 1024
 # Reject oversized HTTP request bodies before multipart parsing/spooling starts.
-MAX_HTTP_BODY_BYTES = MAX_PGN_BYTES + 128 * 1024
-MAX_TEXT_PREVIEW_BYTES = 256 * 1024
+MAX_HTTP_BODY_BYTES = MAX_PGN_BYTES + 256 * 1024
+_READ_CHUNK_BYTES = 64 * 1024
 
 # Limit concurrent CPU-bound encode/decode tasks so bursts don't starve the server.
 _CPU_SEMAPHORE = asyncio.Semaphore(4)
@@ -94,16 +100,46 @@ def _pgn_download_name(source_filename: str, kind: str) -> str:
 
 
 def _detect_previewable_image_type(data: bytes) -> str | None:
-    """Detect PNG, JPEG, GIF, or WebP from file signatures (never SVG)."""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
+    return detect_previewable_image_type(data)
+
+
+async def _save_upload_limited(
+    uploaded: StarletteUploadFile, dest_path: Path, limit: int, *, validate_utf8: bool = False
+) -> int:
+    total = 0
+    decoder = codecs.getincrementaldecoder("utf-8")() if validate_utf8 else None
+    with dest_path.open("wb") as out:
+        while True:
+            chunk = await uploaded.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                dest_path.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upload exceeds the {_format_bytes(limit)} limit.",
+                )
+            if decoder is not None:
+                try:
+                    decoder.decode(chunk, final=False)
+                except UnicodeDecodeError as exc:
+                    dest_path.unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Uploaded PGN file is not valid UTF-8 text.",
+                    ) from exc
+            out.write(chunk)
+    if decoder is not None:
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError as exc:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded PGN file is not valid UTF-8 text.",
+            ) from exc
+    return total
 
 
 MAX_REPLAY_GAMES = 20
@@ -210,6 +246,211 @@ async def get_config() -> dict[str, int]:
         "max_upload_bytes": MAX_UPLOAD_BYTES,
         "max_pgn_bytes": MAX_PGN_BYTES,
     }
+
+
+@app.post("/api/jobs/encode", status_code=202)
+async def start_encode_job(request: Request) -> dict[str, object]:
+    try:
+        form = await request.form(
+            max_files=2,
+            max_fields=10,
+            max_part_size=MAX_UPLOAD_BYTES + 1,
+        )
+    except StarletteHTTPException as exc:
+        if "exceeded maximum size" in str(exc.detail).lower():
+            raise HTTPException(
+                status_code=413,
+                detail=f"Input exceeds the {_format_bytes(MAX_UPLOAD_BYTES)} upload limit.",
+            ) from exc
+        raise
+
+    job = job_manager.create_job("encode")
+    input_path = job.temp_dir / "input.bin"
+    try:
+        mode = str(form.get("mode") or "text")
+        password_field = form.get("password")
+        if isinstance(password_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Password must be plain text.")
+        password = password_field if password_field else None
+        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
+            )
+
+        if mode == "text":
+            text_field = form.get("text")
+            if isinstance(text_field, StarletteUploadFile):
+                raise HTTPException(status_code=400, detail="Text input must be plain text.")
+            raw = (text_field or "").encode("utf-8")
+            if len(raw) > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"Text is too large ({_format_bytes(len(raw))}). "
+                        f"Maximum allowed size is {_format_bytes(MAX_UPLOAD_BYTES)}."
+                    ),
+                )
+            input_path.write_bytes(raw)
+            original_size = len(raw)
+            filename = "message.txt"
+            content_type = "text/plain; charset=utf-8"
+        elif mode == "file":
+            uploaded = form.get("file")
+            if not isinstance(uploaded, StarletteUploadFile) or not uploaded.filename:
+                raise HTTPException(status_code=400, detail="Please choose a file to encode.")
+            original_size = await _save_upload_limited(
+                uploaded, input_path, MAX_UPLOAD_BYTES
+            )
+            filename = sanitize_filename(uploaded.filename, default="file.bin")
+            content_type = sanitize_content_type(
+                uploaded.content_type or "application/octet-stream"
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid encode mode. Expected 'text' or 'file'.",
+            )
+    except Exception:
+        job_manager._cleanup_dir(job.temp_dir)
+        job_manager._jobs.pop(job.job_id, None)
+        raise
+    finally:
+        await form.close()
+
+    job_manager.start_encode_job(
+        job,
+        mode=mode,
+        filename=filename,
+        pgn_filename=_pgn_download_name(filename, mode),
+        content_type=content_type,
+        input_path=input_path,
+        original_size=original_size,
+        password=password,
+    )
+    return job.to_dict()
+
+
+@app.post("/api/jobs/decode", status_code=202)
+async def start_decode_job(request: Request) -> dict[str, object]:
+    try:
+        form = await request.form(
+            max_files=2,
+            max_fields=10,
+            max_part_size=MAX_PGN_BYTES + 1,
+        )
+    except StarletteHTTPException as exc:
+        if "exceeded maximum size" in str(exc.detail).lower():
+            raise HTTPException(
+                status_code=413,
+                detail=f"PGN text exceeds the {_format_bytes(MAX_PGN_BYTES)} limit.",
+            ) from exc
+        raise
+
+    job = job_manager.create_job("decode")
+    pgn_path = job.temp_dir / "input.pgn"
+    try:
+        password_field = form.get("password")
+        if isinstance(password_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Password must be plain text.")
+        password = password_field if password_field else None
+        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
+            )
+
+        pgn_file = form.get("pgn_file")
+        if isinstance(pgn_file, StarletteUploadFile) and pgn_file.filename:
+            pgn_size = await _save_upload_limited(
+                pgn_file, pgn_path, MAX_PGN_BYTES, validate_utf8=True
+            )
+            if pgn_size == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please paste PGN text or upload a .pgn file to decode.",
+                )
+        else:
+            pgn_text = form.get("pgn_text")
+            if isinstance(pgn_text, StarletteUploadFile):
+                raise HTTPException(status_code=400, detail="PGN text input must be plain text.")
+            source_pgn = pgn_text or ""
+            raw_pgn = source_pgn.encode("utf-8")
+            if len(raw_pgn) > MAX_PGN_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"PGN text exceeds the {_format_bytes(MAX_PGN_BYTES)} limit.",
+                )
+            if not source_pgn.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please paste PGN text or upload a .pgn file to decode.",
+                )
+            pgn_path.write_bytes(raw_pgn)
+            pgn_size = len(raw_pgn)
+    except Exception:
+        job_manager._cleanup_dir(job.temp_dir)
+        job_manager._jobs.pop(job.job_id, None)
+        raise
+    finally:
+        await form.close()
+
+    job_manager.start_decode_job(
+        job,
+        pgn_path=pgn_path,
+        pgn_size=pgn_size,
+        password=password,
+    )
+    return job.to_dict()
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job_status(job_id: str) -> dict[str, object]:
+    job = job_manager.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found or expired.")
+    return job.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str) -> dict[str, object]:
+    job = job_manager.cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found or expired.")
+    return job.to_dict()
+
+
+@app.get("/api/jobs/{job_id}/download")
+async def download_job_output(job_id: str) -> FileResponse:
+    job = job_manager.get(job_id)
+    if job is None or job.status != "done" or job.output_path is None:
+        raise HTTPException(status_code=404, detail="Download is not available or expired.")
+    if not job.output_path.exists():
+        raise HTTPException(status_code=404, detail="Download file is no longer available.")
+    return FileResponse(
+        path=job.output_path,
+        media_type=job.download_media_type,
+        filename=job.download_filename,
+        content_disposition_type="attachment",
+    )
+
+
+@app.get("/api/jobs/{job_id}/preview")
+async def preview_job_image(job_id: str) -> FileResponse:
+    job = job_manager.get(job_id)
+    if (
+        job is None
+        or job.status != "done"
+        or job.output_path is None
+        or not job.image_media_type
+        or not job.output_path.exists()
+    ):
+        raise HTTPException(status_code=404, detail="Image preview is not available.")
+    return FileResponse(
+        path=job.output_path,
+        media_type=job.image_media_type,
+        content_disposition_type="inline",
+    )
 
 
 @app.post("/api/encode")

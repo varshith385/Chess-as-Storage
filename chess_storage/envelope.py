@@ -26,8 +26,8 @@ ENVELOPE_MAGIC = b"CHS2"
 _META_LENGTH_BYTES = 4
 _HEADER_BYTES = len(ENVELOPE_MAGIC) + _META_LENGTH_BYTES
 
-# 2 MB allows up to 32x compression on a 64 KB upload while limiting bomb amplification.
-MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024
+# 32 MB covers ~10.7x compression on a 3 MB upload while bounding bomb amplification.
+MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 
 # OWASP-recommended iteration count for PBKDF2-HMAC-SHA256.
 _KDF_NAME = "pbkdf2-sha256"

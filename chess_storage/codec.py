@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from operator import itemgetter
 import re
 import chess
 import chess.pgn
@@ -118,7 +119,10 @@ class _BitWriter:
 
 
 def _sorted_legal_moves(board: chess.Board) -> list[chess.Move]:
-    return sorted(board.legal_moves, key=lambda move: move.uci())
+    # Sorting (uci_str, move) avoids Python lambda overhead per legal move.
+    pairs = [(move.uci(), move) for move in board.legal_moves]
+    pairs.sort(key=itemgetter(0))
+    return [pair[1] for pair in pairs]
 
 
 def _bits_for_move_count(move_count: int) -> int:
@@ -182,8 +186,19 @@ def encode_bytes(data: bytes) -> str:
     return "\n\n".join(games) + "\n"
 
 
-def encode_bytes_single_game(data: bytes) -> str | None:
-    """Encode bytes into exactly one game, returning None immediately on overflow."""
+def _game_to_pgn_from_moves(moves: list[chess.Move], result: str, round_number: int = 1) -> str:
+    game = _new_game(round_number)
+    node: chess.pgn.GameNode = game
+    for move in moves:
+        node = node.add_variation(move)
+    game.headers["Result"] = result
+    return str(game)
+
+
+def encode_bytes_single_game_with_stats(
+    data: bytes, round_number: int = 1
+) -> tuple[str, int] | None:
+    """Encode bytes into one game, returning (pgn, ply_count) or None on overflow."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"Expected bytes-like object, got {type(data).__name__}.")
 
@@ -196,8 +211,7 @@ def encode_bytes_single_game(data: bytes) -> str | None:
     framed = len(raw).to_bytes(LENGTH_PREFIX_BYTES, "big") + raw
     reader = _BitReader(framed)
     board = chess.Board()
-    game = _new_game(1)
-    node: chess.pgn.GameNode = game
+    moves: list[chess.Move] = []
 
     while reader.has_more():
         legal_moves = _sorted_legal_moves(board)
@@ -206,21 +220,88 @@ def encode_bytes_single_game(data: bytes) -> str | None:
         move = legal_moves[index]
 
         board.push(move)
-        node = node.add_variation(move)
+        moves.append(move)
 
         if board.is_game_over() and reader.has_more():
             return None
 
-    game.headers["Result"] = board.result() if board.is_game_over() else "*"
-    return str(game)
+    result = board.result() if board.is_game_over() else "*"
+    return _game_to_pgn_from_moves(moves, result, round_number=round_number), len(moves)
 
 
-def _validate_pgn_syntax(pgn_text: str) -> None:
+def encode_bytes_single_game(data: bytes, round_number: int = 1) -> str | None:
+    """Encode bytes into exactly one game, returning None immediately on overflow."""
+    res = encode_bytes_single_game_with_stats(data, round_number=round_number)
+    return res[0] if res is not None else None
+
+
+def decode_single_game_obj(game: chess.pgn.Game, game_number: int = 1) -> bytes:
+    """Decode one already-parsed chess.pgn.Game object back into its raw bytes."""
+    if game.errors:
+        raise CorruptedPGNError(f"Damaged PGN in game {game_number}: {game.errors[0]}")
+
+    writer = _BitWriter()
+    expected_length: int | None = None
+    board = game.board()
+    game_moves = 0
+
+    for move in game.mainline_moves():
+        game_moves += 1
+        legal_moves = _sorted_legal_moves(board)
+        bits = _bits_for_move_count(len(legal_moves))
+
+        try:
+            index = legal_moves.index(move)
+        except ValueError as exc:
+            raise CorruptedPGNError(
+                f"Illegal move '{move.uci()}' at ply {game_moves} in game {game_number}."
+            ) from exc
+
+        if bits > 0 and index >= (1 << bits):
+            raise CorruptedPGNError(
+                f"Move '{move.uci()}' at ply {game_moves} in game {game_number} "
+                f"has index {index}, which is outside the encodable range 0..{(1 << bits) - 1}."
+            )
+
+        writer.write_bits(index, bits)
+        board.push(move)
+
+        if expected_length is None and writer.byte_count >= LENGTH_PREFIX_BYTES:
+            expected_length = int.from_bytes(
+                writer.slice_bytes(0, LENGTH_PREFIX_BYTES), "big"
+            )
+
+        if (
+            expected_length is not None
+            and writer.byte_count >= LENGTH_PREFIX_BYTES + expected_length
+        ):
+            return writer.slice_bytes(
+                LENGTH_PREFIX_BYTES, LENGTH_PREFIX_BYTES + expected_length
+            )
+
+    if game_moves == 0:
+        raise CorruptedPGNError(f"Game {game_number} contains no moves.")
+
+    if expected_length is None:
+        raise IncompletePGNError(
+            f"PGN ended before the {LENGTH_PREFIX_BYTES}-byte length header was complete "
+            f"(decoded {writer.byte_count} header bytes)."
+        )
+
+    decoded_payload_bytes = writer.byte_count - LENGTH_PREFIX_BYTES
+    raise IncompletePGNError(
+        f"PGN is incomplete: expected {expected_length} data bytes, "
+        f"but only decoded {decoded_payload_bytes}."
+    )
+
+
+def _validate_pgn_lines(lines: io.TextIOBase | list[str]) -> None:
     """Catch unparseable tokens that python-chess's forgiving parser skips silently."""
-    text = pgn_text.lstrip("\ufeff")
     in_comment = False
 
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.lstrip("\ufeff") if line_number == 1 else raw_line
+        line = line.rstrip("\r\n")
         if in_comment:
             close_index = line.find("}")
             if close_index == -1:
@@ -250,6 +331,10 @@ def _validate_pgn_syntax(pgn_text: str) -> None:
 
     if in_comment:
         raise CorruptedPGNError("Damaged PGN: unclosed '{' comment.")
+
+
+def _validate_pgn_syntax(pgn_text: str) -> None:
+    _validate_pgn_lines(pgn_text.splitlines())
 
 
 def decode_pgn(pgn_text: str) -> bytes:

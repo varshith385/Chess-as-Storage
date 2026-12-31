@@ -1,10 +1,14 @@
 (() => {
+  const MANY_GAMES_THRESHOLD = 20;
+
   const state = {
-    maxUploadBytes: 64 * 1024,
-    maxPgnBytes: 2 * 1024 * 1024,
+    maxUploadBytes: 3 * 1024 * 1024,
+    maxPgnBytes: 96 * 1024 * 1024,
     encodeMode: "text",
     decodeMode: "paste",
-    encodedPgn: "",
+    encodedPgnPreview: "",
+    encodedPgnTruncated: false,
+    encodedDownloadUrl: null,
     encodedGames: [],
     copiedGames: new Set(),
     encodedPgnFilename: "message.pgn",
@@ -14,6 +18,10 @@
     viewerGameIndex: 0,
     viewerPly: 0,
     viewerTimer: null,
+    encodeJobId: null,
+    encodePollTimer: null,
+    decodeJobId: null,
+    decodePollTimer: null,
   };
 
   // Minimal self-contained SVG chess pieces (standard silhouettes, no external assets).
@@ -245,6 +253,99 @@
     const img = $("decode-image-preview");
     img.removeAttribute("src");
     $("decode-image-preview-wrap").classList.add("hidden");
+  }
+
+  function triggerDownloadUrl(url, filename) {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename || "";
+    document.body.append(link);
+    link.click();
+    link.remove();
+  }
+
+  function stopPolling(kind) {
+    const key = kind === "encode" ? "encodePollTimer" : "decodePollTimer";
+    if (state[key] !== null) {
+      clearTimeout(state[key]);
+      state[key] = null;
+    }
+  }
+
+  function hideProgress(kind) {
+    stopPolling(kind);
+    const prefix = kind === "encode" ? "encode" : "decode";
+    $(`${prefix}-progress`).classList.add("hidden");
+    $(`${prefix}-progress-bar`).value = 0;
+    $(`${prefix}-cancel`).disabled = false;
+  }
+
+  function updateProgress(kind, job) {
+    const prefix = kind === "encode" ? "encode" : "decode";
+    const pct = Math.round((job.progress || 0) * 100);
+    $(`${prefix}-progress-bar`).value = pct;
+    $(`${prefix}-progress-text`).textContent = `${job.message || "Working…"} (${pct}%)`;
+    $(`${prefix}-progress`).classList.remove("hidden");
+  }
+
+  function pollJob(kind, jobId, onDone, onError, onCancelled) {
+    stopPolling(kind);
+    const timerKey = kind === "encode" ? "encodePollTimer" : "decodePollTimer";
+    const idKey = kind === "encode" ? "encodeJobId" : "decodeJobId";
+
+    const tick = async () => {
+      if (state[idKey] !== jobId) return;
+      try {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const job = await readJsonResponse(res);
+        if (state[idKey] !== jobId) return;
+
+        if (job.status === "done") {
+          state[idKey] = null;
+          hideProgress(kind);
+          onDone(job.result);
+          return;
+        }
+        if (job.status === "cancelled") {
+          state[idKey] = null;
+          hideProgress(kind);
+          onCancelled();
+          return;
+        }
+        if (job.status === "error") {
+          state[idKey] = null;
+          hideProgress(kind);
+          const err = new Error(job.error || "Job failed.");
+          err.code = job.error_code || null;
+          onError(err);
+          return;
+        }
+
+        updateProgress(kind, job);
+        state[timerKey] = setTimeout(tick, 350);
+      } catch (err) {
+        state[idKey] = null;
+        hideProgress(kind);
+        onError(err);
+      }
+    };
+
+    state[timerKey] = setTimeout(tick, 120);
+  }
+
+  async function cancelActiveJob(kind) {
+    const idKey = kind === "encode" ? "encodeJobId" : "decodeJobId";
+    const prefix = kind === "encode" ? "encode" : "decode";
+    const jobId = state[idKey];
+    if (!jobId) return;
+
+    $(`${prefix}-cancel`).disabled = true;
+    $(`${prefix}-progress-text`).textContent = "Cancelling…";
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+    } catch {
+      // Polling will finish cleanup.
+    }
   }
 
   function extractMoveSnippet(gamePgn) {
@@ -580,6 +681,9 @@
     "Drop a .pgn file here or click to browse"
   );
 
+  $("encode-cancel").addEventListener("click", () => cancelActiveJob("encode"));
+  $("decode-cancel").addEventListener("click", () => cancelActiveJob("decode"));
+
   $("encode-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     clearError("encode-error");
@@ -611,43 +715,92 @@
 
     const submitBtn = $("encode-submit");
     setBusy(submitBtn, true, "Encode to PGN", "Encoding…");
+    $("encode-result").classList.add("hidden");
+    resetChesscomPanel();
+    renderGamesList([]);
+    setReplays([], false);
 
     try {
-      const response = await fetch("/api/encode", { method: "POST", body: formData });
-      const data = await readJsonResponse(response);
+      const response = await fetch("/api/jobs/encode", { method: "POST", body: formData });
+      const started = await readJsonResponse(response);
+      state.encodeJobId = started.job_id;
+      updateProgress("encode", started);
 
-      state.encodedPgn = data.pgn;
-      state.encodedGames = Array.isArray(data.games) ? data.games : [data.pgn];
-      state.copiedGames = new Set();
-      state.encodedPgnFilename = data.pgn_filename;
-      resetChesscomPanel();
-      renderStats("encode-stats", data.stats);
-      renderGamesList(state.encodedGames);
-      setReplays(data.replays, data.replays_truncated);
-      $("encode-pgn-preview").textContent = data.pgn;
-      $("encode-result").classList.remove("hidden");
+      pollJob(
+        "encode",
+        started.job_id,
+        (data) => {
+          setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          state.encodedPgnPreview = data.pgn_preview || "";
+          state.encodedPgnTruncated = Boolean(data.pgn_truncated);
+          state.encodedDownloadUrl = data.download_url;
+          state.encodedGames = Array.isArray(data.games) ? data.games : [];
+          state.copiedGames = new Set();
+          state.encodedPgnFilename = data.pgn_filename;
+          resetChesscomPanel();
+          renderStats("encode-stats", data.stats);
+
+          const tooManyForChesscom = data.stats.game_count > MANY_GAMES_THRESHOLD;
+          $("save-chesscom").classList.toggle("hidden", tooManyForChesscom);
+          $("many-games-disclaimer").classList.toggle("hidden", !tooManyForChesscom);
+          renderGamesList(tooManyForChesscom ? [] : state.encodedGames);
+
+          $("copy-pgn").classList.toggle("hidden", state.encodedPgnTruncated);
+          const previewNote = $("encode-preview-note");
+          if (state.encodedPgnTruncated) {
+            previewNote.textContent =
+              `Showing first ${formatBytes(state.encodedPgnPreview.length)} of ${formatBytes(data.stats.pgn_size)}. Use Download .pgn for the full file.`;
+            previewNote.classList.remove("hidden");
+          } else {
+            previewNote.textContent = "";
+            previewNote.classList.add("hidden");
+          }
+
+          setReplays(data.replays, data.replays_truncated);
+          $("encode-pgn-preview").textContent = state.encodedPgnPreview;
+          $("encode-result").classList.remove("hidden");
+        },
+        (error) => {
+          setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          $("encode-result").classList.add("hidden");
+          resetChesscomPanel();
+          renderGamesList([]);
+          setReplays([], false);
+          showError("encode-error", error.message);
+        },
+        () => {
+          setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+          showError("encode-error", "Encoding cancelled.");
+        }
+      );
     } catch (error) {
-      $("encode-result").classList.add("hidden");
-      resetChesscomPanel();
-      renderGamesList([]);
-      setReplays([], false);
-      showError("encode-error", error.message);
-    } finally {
+      hideProgress("encode");
       setBusy(submitBtn, false, "Encode to PGN", "Encoding…");
+      showError("encode-error", error.message);
     }
   });
 
   $("encode-clear").addEventListener("click", () => {
+    if (state.encodeJobId) cancelActiveJob("encode");
+    hideProgress("encode");
+    state.encodeJobId = null;
+    setBusy($("encode-submit"), false, "Encode to PGN", "Encoding…");
     $("encode-text").value = "";
     $("encode-file").value = "";
     $("encode-password").value = "";
     $("encode-file-label").textContent = "Drop a file here or click to browse";
     $("encode-result").classList.add("hidden");
+    $("many-games-disclaimer").classList.add("hidden");
+    $("encode-preview-note").classList.add("hidden");
+    $("save-chesscom").classList.remove("hidden");
+    $("copy-pgn").classList.remove("hidden");
     resetChesscomPanel();
     renderGamesList([]);
     setReplays([], false);
     clearError("encode-error");
-    state.encodedPgn = "";
+    state.encodedPgnPreview = "";
+    state.encodedPgnTruncated = false;
+    state.encodedDownloadUrl = null;
     state.encodedGames = [];
     state.copiedGames = new Set();
   });
@@ -733,14 +886,15 @@
   });
 
   $("copy-pgn").addEventListener("click", () => {
-    copyText($("copy-pgn"), state.encodedPgn, "Copy PGN");
+    if (state.encodedPgnTruncated || !state.encodedPgnPreview) return;
+    copyText($("copy-pgn"), state.encodedPgnPreview, "Copy PGN");
   });
 
   $("save-chesscom").addEventListener("click", async () => {
-    if (!state.encodedPgn) return;
+    if (!state.encodedGames.length || state.encodedGames.length > MANY_GAMES_THRESHOLD) return;
 
     const multiGame = state.encodedGames.length > 1;
-    const textToCopy = multiGame ? state.encodedGames[0] : state.encodedPgn;
+    const textToCopy = multiGame ? state.encodedGames[0] : state.encodedPgnPreview;
 
     // Open synchronously inside the click handler so browsers don't block it as a popup.
     window.open("https://www.chess.com/analysis", "_blank", "noopener,noreferrer");
@@ -764,7 +918,7 @@
         ? `Game 1 of ${state.encodedGames.length} copied! Save it on Chess.com:`
         : `Could not auto-copy. Use "Copy Game 1" below and save on Chess.com:`;
       note.textContent =
-        `There are ${state.encodedGames.length} games. Save each numbered game in order below; when decoding later, paste them back together in the same order with a blank line between games.`;
+        `There are ${state.encodedGames.length} games. Save each numbered game in order below; when decoding later, paste them back together in any order.`;
       note.classList.remove("hidden");
     } else {
       title.textContent = copied
@@ -778,11 +932,8 @@
   });
 
   $("download-pgn").addEventListener("click", () => {
-    if (!state.encodedPgn) return;
-    downloadBlob(
-      new Blob([state.encodedPgn], { type: "application/x-chess-pgn;charset=utf-8" }),
-      state.encodedPgnFilename
-    );
+    if (!state.encodedDownloadUrl) return;
+    triggerDownloadUrl(state.encodedDownloadUrl, state.encodedPgnFilename);
   });
 
   $("decode-form").addEventListener("submit", async (event) => {
@@ -821,74 +972,93 @@
 
     const submitBtn = $("decode-submit");
     setBusy(submitBtn, true, "Decode PGN", "Decoding…");
+    $("decode-result").classList.add("hidden");
 
     try {
-      const response = await fetch("/api/decode", { method: "POST", body: formData });
-      const data = await readJsonResponse(response);
+      const response = await fetch("/api/jobs/decode", { method: "POST", body: formData });
+      const started = await readJsonResponse(response);
+      state.decodeJobId = started.job_id;
+      updateProgress("decode", started);
 
-      state.decodedResult = data;
-      renderStats("decode-stats", data.stats);
+      pollJob(
+        "decode",
+        started.job_id,
+        (data) => {
+          setBusy(submitBtn, false, "Decode PGN", "Decoding…");
+          state.decodedResult = data;
+          renderStats("decode-stats", data.stats);
 
-      const metaSource = data.has_envelope
-        ? "Metadata recovered from encoded moves"
-        : "No metadata envelope (raw codec PGN)";
-      const flags = [];
-      if (data.compressed) flags.push("compressed");
-      if (data.encrypted) flags.push("encrypted");
-      if (data.checksum_verified) flags.push("checksum verified ✓");
-      if (data.file_id) flags.push(`file ID ${data.file_id}`);
-      if (data.reordered) flags.push("reordered automatically");
-      const flagText = flags.length ? ` · ${flags.join(" · ")}` : "";
-      $("decode-meta").textContent =
-        `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;
+          const metaSource = data.has_envelope
+            ? "Metadata recovered from encoded moves"
+            : "No metadata envelope (raw codec PGN)";
+          const flags = [];
+          if (data.compressed) flags.push("compressed");
+          if (data.encrypted) flags.push("encrypted");
+          if (data.checksum_verified) flags.push("checksum verified ✓");
+          if (data.file_id) flags.push(`file ID ${data.file_id}`);
+          if (data.reordered) flags.push("reordered automatically");
+          const flagText = flags.length ? ` · ${flags.join(" · ")}` : "";
+          $("decode-meta").textContent =
+            `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;
 
-      const downloadBtn = $("download-decoded");
-      downloadBtn.textContent = `Download ${data.filename}`;
+          const downloadBtn = $("download-decoded");
+          downloadBtn.textContent = `Download ${data.filename}`;
 
-      const textPreview = $("decode-text-preview");
-      const copyBtn = $("copy-decoded-text");
-      const binaryNote = $("decode-binary-note");
+          const textPreview = $("decode-text-preview");
+          const copyBtn = $("copy-decoded-text");
+          const binaryNote = $("decode-binary-note");
 
-      if (data.is_image && data.image_media_type) {
-        const bytes = base64ToBytes(data.data_base64);
-        const blob = new Blob([bytes], { type: data.image_media_type });
-        state.imagePreviewUrl = URL.createObjectURL(blob);
-        const img = $("decode-image-preview");
-        img.src = state.imagePreviewUrl;
-        img.alt = `Preview of ${data.filename}`;
-        $("decode-image-preview-wrap").classList.remove("hidden");
+          if (data.is_image && data.preview_url) {
+            const img = $("decode-image-preview");
+            img.src = data.preview_url;
+            img.alt = `Preview of ${data.filename}`;
+            $("decode-image-preview-wrap").classList.remove("hidden");
+            textPreview.classList.add("hidden");
+            copyBtn.classList.add("hidden");
+            binaryNote.classList.add("hidden");
+          } else if (data.is_text && data.text_preview !== null) {
+            textPreview.textContent = data.text_preview;
+            textPreview.classList.remove("hidden");
+            copyBtn.classList.remove("hidden");
+            binaryNote.classList.add("hidden");
+          } else {
+            textPreview.classList.add("hidden");
+            copyBtn.classList.add("hidden");
+            binaryNote.textContent =
+              `File decoded (${data.filename}, ${formatBytes(data.stats.original_size)}). Click "Download ${data.filename}" to save the exact original bytes.`;
+            binaryNote.classList.remove("hidden");
+          }
 
-        textPreview.classList.add("hidden");
-        copyBtn.classList.add("hidden");
-        binaryNote.classList.add("hidden");
-      } else if (data.is_text && data.text_preview !== null) {
-        textPreview.textContent = data.text_preview;
-        textPreview.classList.remove("hidden");
-        copyBtn.classList.remove("hidden");
-        binaryNote.classList.add("hidden");
-      } else {
-        textPreview.classList.add("hidden");
-        copyBtn.classList.add("hidden");
-        binaryNote.textContent =
-          `Binary file decoded (${data.filename}, ${formatBytes(data.stats.original_size)}). Click "Download ${data.filename}" to save the exact original bytes.`;
-        binaryNote.classList.remove("hidden");
-      }
-
-      $("decode-result").classList.remove("hidden");
+          $("decode-result").classList.remove("hidden");
+        },
+        (error) => {
+          setBusy(submitBtn, false, "Decode PGN", "Decoding…");
+          clearImagePreview();
+          $("decode-result").classList.add("hidden");
+          showError("decode-error", error.message);
+          if (error.code === "password_required" || error.code === "wrong_password") {
+            $("decode-password").classList.add("input-attention");
+            $("decode-password").focus();
+          }
+        },
+        () => {
+          setBusy(submitBtn, false, "Decode PGN", "Decoding…");
+          showError("decode-error", "Decoding cancelled.");
+        }
+      );
     } catch (error) {
-      clearImagePreview();
-      $("decode-result").classList.add("hidden");
-      showError("decode-error", error.message);
-      if (error.code === "password_required" || error.code === "wrong_password") {
-        $("decode-password").classList.add("input-attention");
-        $("decode-password").focus();
-      }
-    } finally {
+      hideProgress("decode");
       setBusy(submitBtn, false, "Decode PGN", "Decoding…");
+      clearImagePreview();
+      showError("decode-error", error.message);
     }
   });
 
   $("decode-clear").addEventListener("click", () => {
+    if (state.decodeJobId) cancelActiveJob("decode");
+    hideProgress("decode");
+    state.decodeJobId = null;
+    setBusy($("decode-submit"), false, "Decode PGN", "Decoding…");
     $("decode-pgn-text").value = "";
     $("decode-pgn-file").value = "";
     $("decode-password").value = "";
@@ -907,12 +1077,8 @@
 
   $("download-decoded").addEventListener("click", () => {
     const result = state.decodedResult;
-    if (!result) return;
-    const bytes = base64ToBytes(result.data_base64);
-    downloadBlob(
-      new Blob([bytes], { type: result.content_type || "application/octet-stream" }),
-      result.filename
-    );
+    if (!result?.download_url) return;
+    triggerDownloadUrl(result.download_url, result.filename);
   });
 
   loadConfig();
