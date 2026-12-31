@@ -141,20 +141,14 @@
         </form>
 
         <div id="encode-progress" class="progress-box hidden" role="status" aria-live="polite">
-          <div class="progress-row">
-            <div class="chess-stage" aria-hidden="true">
-              <span class="stage-tile light"><span class="flying-piece fp-1">♘</span></span>
-              <span class="stage-tile dark"><span class="flying-piece fp-2">♗</span></span>
-              <span class="stage-tile light"><span class="flying-piece fp-3">♖</span></span>
-              <span class="stage-tile dark"><span class="flying-piece fp-4">♕</span></span>
-            </div>
-            <div class="progress-body">
-              <div class="progress-top">
-                <span id="encode-progress-text">Starting…</span>
-                <button id="encode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
-              </div>
-              <progress id="encode-progress-bar" max="100" value="0"></progress>
-            </div>
+          <div class="progress-top">
+            <span id="encode-progress-text">Starting…</span>
+            <button id="encode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          </div>
+          <canvas id="encode-processing-canvas" class="processing-canvas" aria-hidden="true"></canvas>
+          <div class="progress-bar-wrap">
+            <progress id="encode-progress-bar" max="100" value="0"></progress>
+            <span class="progress-sheen-layer" aria-hidden="true"></span>
           </div>
         </div>
 
@@ -307,20 +301,14 @@
         </form>
 
         <div id="decode-progress" class="progress-box hidden" role="status" aria-live="polite">
-          <div class="progress-row">
-            <div class="chess-stage" aria-hidden="true">
-              <span class="stage-tile dark"><span class="flying-piece fp-1">♜</span></span>
-              <span class="stage-tile light"><span class="flying-piece fp-2">♞</span></span>
-              <span class="stage-tile dark"><span class="flying-piece fp-3">♝</span></span>
-              <span class="stage-tile light"><span class="flying-piece fp-4">♚</span></span>
-            </div>
-            <div class="progress-body">
-              <div class="progress-top">
-                <span id="decode-progress-text">Starting…</span>
-                <button id="decode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
-              </div>
-              <progress id="decode-progress-bar" max="100" value="0"></progress>
-            </div>
+          <div class="progress-top">
+            <span id="decode-progress-text">Starting…</span>
+            <button id="decode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          </div>
+          <canvas id="decode-processing-canvas" class="processing-canvas" aria-hidden="true"></canvas>
+          <div class="progress-bar-wrap">
+            <progress id="decode-progress-bar" max="100" value="0"></progress>
+            <span class="progress-sheen-layer" aria-hidden="true"></span>
           </div>
         </div>
 
@@ -358,6 +346,7 @@
   </div>
 
   <script src="/static/intro.js"></script>
+  <script src="/static/processing.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

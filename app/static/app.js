@@ -436,6 +436,7 @@
     $(`${prefix}-progress`).classList.add("hidden");
     $(`${prefix}-progress-bar`).value = 0;
     $(`${prefix}-cancel`).disabled = false;
+    window.ChessProcessingAnim?.[kind]?.stop();
   }
 
   function updateProgress(kind, job) {
@@ -453,6 +454,11 @@
     }
     $(`${prefix}-progress-text`).textContent = `${job.message || "Working…"} (${pct}%)${extra}`;
     $(`${prefix}-progress`).classList.remove("hidden");
+    const anim = window.ChessProcessingAnim?.[kind];
+    if (anim) {
+      anim.setProgress(job.progress || 0);
+      anim.start();
+    }
   }
 
   function pollJob(kind, jobId, onDone, onError, onCancelled) {

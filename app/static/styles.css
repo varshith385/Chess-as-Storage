@@ -59,17 +59,16 @@ body.intro-active {
   z-index: 1000;
   display: grid;
   place-items: center;
-  background:
-    radial-gradient(circle at 50% 45%, rgba(44, 110, 73, 0.08), transparent 55%),
-    var(--bg);
+  background: #131916;
   opacity: 1;
   transform: scale(1);
-  transition: opacity 650ms var(--ease-out), transform 650ms var(--ease-out);
+  will-change: transform, opacity;
+  transition: opacity 680ms var(--ease-out), transform 680ms var(--ease-out);
 }
 
 .intro-overlay.is-exiting {
   opacity: 0;
-  transform: scale(1.06);
+  transform: scale(1.07);
   pointer-events: none;
 }
 
@@ -677,7 +676,7 @@ input[type="text"]:focus {
   border-radius: 7px;
 }
 
-/* ---------- Progress Box with Flying Chess Pieces ---------- */
+/* ---------- Progress Box with Smooth Canvas Gliders ---------- */
 
 .progress-box {
   margin-top: 1.25rem;
@@ -689,96 +688,76 @@ input[type="text"]:focus {
   animation: fade-rise 700ms var(--ease-out) both;
 }
 
-.progress-row {
-  display: flex;
-  align-items: center;
-  gap: 0.95rem;
-}
-
-.chess-stage {
-  display: grid;
-  grid-template-columns: repeat(2, 26px);
-  grid-template-rows: repeat(2, 26px);
-  flex-shrink: 0;
-  border-radius: 6px;
-  overflow: hidden;
-  border: 1px solid var(--ink);
-  box-shadow: 0 3px 10px rgba(30, 36, 33, 0.14);
-}
-
-.stage-tile {
-  display: grid;
-  place-items: center;
-  position: relative;
-}
-
-.stage-tile.light {
-  background: #f0e9db;
-  color: #1e2421;
-}
-
-.stage-tile.dark {
-  background: #4d7c5f;
-  color: #fffdf9;
-}
-
-.flying-piece {
-  display: block;
-  font-size: 1.05rem;
-  line-height: 1;
-  will-change: transform, opacity;
-  animation: piece-fly 3.2s var(--ease-out) infinite;
-}
-
-.fp-1 { animation-delay: 0s; }
-.fp-2 { animation-delay: 0.4s; }
-.fp-3 { animation-delay: 0.8s; }
-.fp-4 { animation-delay: 1.2s; }
-
-.progress-body {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
 .progress-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  margin-bottom: 0.55rem;
+  margin-bottom: 0.45rem;
   font-size: 0.88rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
+.processing-canvas {
+  display: block;
+  width: 100%;
+  height: 52px;
+  margin-bottom: 0.4rem;
+  border-radius: 8px;
+  background:
+    linear-gradient(180deg, rgba(44, 110, 73, 0.05), rgba(44, 110, 73, 0.01));
+}
+
+.progress-bar-wrap {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #e5dfd2;
+}
+
 .progress-box progress {
+  display: block;
   width: 100%;
   height: 10px;
   border: 0;
   border-radius: 999px;
   overflow: hidden;
   appearance: none;
-  background: #e5dfd2;
+  background: transparent;
 }
 
 .progress-box progress::-webkit-progress-bar {
-  background: #e5dfd2;
+  background: transparent;
   border-radius: 999px;
 }
 
 .progress-box progress::-webkit-progress-value {
   border-radius: 999px;
-  background: linear-gradient(90deg, #2c6e49 0%, #3d8e61 50%, #2c6e49 100%);
-  background-size: 200% 100%;
-  animation: progress-sheen 3.2s linear infinite;
-  transition: width 420ms var(--ease-out);
+  background: var(--accent);
 }
 
 .progress-box progress::-moz-progress-bar {
   border-radius: 999px;
-  background: linear-gradient(90deg, #2c6e49 0%, #3d8e61 50%, #2c6e49 100%);
-  background-size: 200% 100%;
-  animation: progress-sheen 3.2s linear infinite;
+  background: var(--accent);
+}
+
+/* GPU-composited transform-only sheen sweep (no background-position repaint). */
+.progress-sheen-layer {
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 253, 249, 0.42) 50%,
+    transparent 100%
+  );
+  transform: translateX(-120%);
+  will-change: transform;
+  pointer-events: none;
+  animation: progress-sheen-transform 2.4s var(--ease-out) infinite;
 }
 
 /* ---------- Alerts ---------- */
@@ -1355,12 +1334,12 @@ input[type="text"]:focus {
   }
 }
 
-@keyframes progress-sheen {
+@keyframes progress-sheen-transform {
   from {
-    background-position: 200% 0;
+    transform: translateX(-120%);
   }
   to {
-    background-position: 0% 0;
+    transform: translateX(340%);
   }
 }
 
@@ -1420,17 +1399,8 @@ input[type="text"]:focus {
     max-width: 220px;
   }
 
-  .progress-row {
-    gap: 0.7rem;
-  }
-
-  .chess-stage {
-    grid-template-columns: repeat(2, 22px);
-    grid-template-rows: repeat(2, 22px);
-  }
-
-  .flying-piece {
-    font-size: 0.9rem;
+  .processing-canvas {
+    height: 46px;
   }
 
   .estimate-line {
@@ -1452,27 +1422,7 @@ input[type="text"]:focus {
     scroll-behavior: auto !important;
   }
 
-  .flying-piece {
-    opacity: 1 !important;
-    transform: none !important;
-  }
-}
-
-
-/* ---------- Reduced Motion ---------- */
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-
-  .flying-piece {
-    opacity: 1 !important;
-    transform: none !important;
+  .progress-sheen-layer {
+    display: none;
   }
 }

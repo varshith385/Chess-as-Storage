@@ -1029,13 +1029,21 @@ def test_intro_elements_and_script_served_with_csp() -> None:
         'id="intro-canvas"',
         'id="intro-skip"',
         'id="replay-intro"',
+        'id="encode-processing-canvas"',
+        'id="decode-processing-canvas"',
         'src="/static/intro.js"',
+        'src="/static/processing.js"',
     ):
         assert marker in html
 
     js_res = client.get("/static/intro.js")
     assert js_res.status_code == 200
+    assert "What if a chess game could remember?" in js_res.text
     assert "Chess as Storage" in js_res.text
+
+    proc_res = client.get("/static/processing.js")
+    assert proc_res.status_code == 200
+    assert "ChessProcessingAnim" in proc_res.text
 
 
 
