@@ -11,7 +11,7 @@
     <header class="hero">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">♞</span>
-        <div>
+        <div class="brand-text">
           <h1>Chess as Storage</h1>
           <p class="subtitle">Hide any text or file inside legal chess games (PGN) and recover it byte-for-byte.</p>
         </div>
@@ -19,7 +19,8 @@
     </header>
 
     <main class="card">
-      <nav class="tabs" role="tablist" aria-label="Mode">
+      <nav class="tabs" id="main-tabs" data-active="encode" role="tablist" aria-label="Mode">
+        <span class="tab-indicator" aria-hidden="true"></span>
         <button
           id="tab-encode"
           class="tab active"
@@ -44,7 +45,8 @@
 
       <!-- ENCODE TAB -->
       <section id="panel-encode" class="panel" role="tabpanel" aria-labelledby="tab-encode">
-        <div class="mode-switch" role="group" aria-label="Input type">
+        <div class="mode-switch" id="encode-mode-switch" data-mode="text" role="group" aria-label="Input type">
+          <span class="pill-indicator" aria-hidden="true"></span>
           <button id="encode-mode-text" class="pill active" type="button">Text</button>
           <button id="encode-mode-file" class="pill" type="button">File</button>
         </div>
@@ -57,7 +59,7 @@
               rows="5"
               placeholder="Type anything — English, Telugu (నమస్కారం), emoji ♟️🎉, code..."
             ></textarea>
-            <div class="hint" id="encode-text-hint">Max size: 64 KB. Encoded as UTF-8 with metadata stored inside the moves.</div>
+            <div class="hint" id="encode-text-hint">Max size: 3 MB. Encoded as UTF-8 with metadata stored inside the moves.</div>
           </div>
 
           <div id="encode-file-group" class="field-group hidden">
@@ -65,8 +67,15 @@
             <div class="dropzone" id="encode-dropzone">
               <input id="encode-file" type="file" />
               <div class="dropzone-content">
+                <span class="dropzone-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="17 8 12 3 7 8"/>
+                    <line x1="12" y1="3" x2="12" y2="15"/>
+                  </svg>
+                </span>
                 <strong id="encode-file-label">Drop a file here or click to browse</strong>
-                <span id="encode-file-hint">Any file type · Max 64 KB · Filename &amp; type stay inside the encoded moves</span>
+                <span id="encode-file-hint">Any file type · Max 3 MB · Filename &amp; type stay inside the encoded moves</span>
               </div>
             </div>
           </div>
@@ -125,11 +134,21 @@
         </form>
 
         <div id="encode-progress" class="progress-box hidden" role="status" aria-live="polite">
-          <div class="progress-top">
-            <span id="encode-progress-text">Starting…</span>
-            <button id="encode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          <div class="progress-row">
+            <div class="chess-stage" aria-hidden="true">
+              <span class="stage-tile light"><span class="flying-piece fp-1">♘</span></span>
+              <span class="stage-tile dark"><span class="flying-piece fp-2">♗</span></span>
+              <span class="stage-tile light"><span class="flying-piece fp-3">♖</span></span>
+              <span class="stage-tile dark"><span class="flying-piece fp-4">♕</span></span>
+            </div>
+            <div class="progress-body">
+              <div class="progress-top">
+                <span id="encode-progress-text">Starting…</span>
+                <button id="encode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+              </div>
+              <progress id="encode-progress-bar" max="100" value="0"></progress>
+            </div>
           </div>
-          <progress id="encode-progress-bar" max="100" value="0"></progress>
         </div>
 
         <div id="encode-error" class="alert alert-error hidden" role="alert"></div>
@@ -216,7 +235,8 @@
 
       <!-- DECODE TAB -->
       <section id="panel-decode" class="panel hidden" role="tabpanel" aria-labelledby="tab-decode">
-        <div class="mode-switch" role="group" aria-label="PGN source">
+        <div class="mode-switch" id="decode-mode-switch" data-mode="paste" role="group" aria-label="PGN source">
+          <span class="pill-indicator" aria-hidden="true"></span>
           <button id="decode-mode-paste" class="pill active" type="button">Paste PGN</button>
           <button id="decode-mode-file" class="pill" type="button">Upload .pgn</button>
         </div>
@@ -229,7 +249,7 @@
               rows="7"
               placeholder='Paste one or more legal chess games (headers and comments are ignored)...'
             ></textarea>
-            <div class="hint" id="decode-text-hint">Max PGN size: 2 MB.</div>
+            <div class="hint" id="decode-text-hint">Max PGN size: 96 MB.</div>
           </div>
 
           <div id="decode-file-group" class="field-group hidden">
@@ -237,8 +257,16 @@
             <div class="dropzone" id="decode-dropzone">
               <input id="decode-pgn-file" type="file" accept=".pgn,text/plain" />
               <div class="dropzone-content">
+                <span class="dropzone-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                    <polyline points="14 2 14 8 20 8"/>
+                    <polyline points="12 18 12 12"/>
+                    <polyline points="9 15 12 12 15 15"/>
+                  </svg>
+                </span>
                 <strong id="decode-file-label">Drop a .pgn file here or click to browse</strong>
-                <span id="decode-file-hint">Max 2 MB</span>
+                <span id="decode-file-hint">Max 96 MB</span>
               </div>
             </div>
           </div>
@@ -272,11 +300,21 @@
         </form>
 
         <div id="decode-progress" class="progress-box hidden" role="status" aria-live="polite">
-          <div class="progress-top">
-            <span id="decode-progress-text">Starting…</span>
-            <button id="decode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+          <div class="progress-row">
+            <div class="chess-stage" aria-hidden="true">
+              <span class="stage-tile dark"><span class="flying-piece fp-1">♜</span></span>
+              <span class="stage-tile light"><span class="flying-piece fp-2">♞</span></span>
+              <span class="stage-tile dark"><span class="flying-piece fp-3">♝</span></span>
+              <span class="stage-tile light"><span class="flying-piece fp-4">♚</span></span>
+            </div>
+            <div class="progress-body">
+              <div class="progress-top">
+                <span id="decode-progress-text">Starting…</span>
+                <button id="decode-cancel" class="btn btn-secondary btn-small" type="button">Cancel</button>
+              </div>
+              <progress id="decode-progress-bar" max="100" value="0"></progress>
+            </div>
           </div>
-          <progress id="decode-progress-bar" max="100" value="0"></progress>
         </div>
 
         <div id="decode-error" class="alert alert-error hidden" role="alert"></div>

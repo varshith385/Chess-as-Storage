@@ -325,8 +325,18 @@
     return data;
   }
 
+  function replayClass(el, className) {
+    el.classList.remove("anim-enter-right", "anim-enter-left", "anim-swap-right", "anim-swap-left");
+    // Force reflow so rapid repeated switches restart the short entrance cleanly.
+    void el.offsetWidth;
+    el.classList.add(className);
+  }
+
   function switchTab(active) {
     const isEncode = active === "encode";
+    const tabsNav = $("main-tabs");
+    if (tabsNav) tabsNav.dataset.active = isEncode ? "encode" : "decode";
+
     $("tab-encode").classList.toggle("active", isEncode);
     $("tab-encode").setAttribute("aria-selected", String(isEncode));
     $("panel-encode").classList.toggle("hidden", !isEncode);
@@ -334,26 +344,36 @@
     $("tab-decode").classList.toggle("active", !isEncode);
     $("tab-decode").setAttribute("aria-selected", String(!isEncode));
     $("panel-decode").classList.toggle("hidden", isEncode);
+
+    replayClass(isEncode ? $("panel-encode") : $("panel-decode"), isEncode ? "anim-enter-left" : "anim-enter-right");
   }
 
   function setEncodeMode(mode) {
     state.encodeMode = mode;
     const isText = mode === "text";
+    const sw = $("encode-mode-switch");
+    if (sw) sw.dataset.mode = isText ? "text" : "file";
     $("encode-mode-text").classList.toggle("active", isText);
     $("encode-mode-file").classList.toggle("active", !isText);
     $("encode-text-group").classList.toggle("hidden", !isText);
     $("encode-file-group").classList.toggle("hidden", isText);
+    replayClass(isText ? $("encode-text-group") : $("encode-file-group"), isText ? "anim-swap-left" : "anim-swap-right");
     clearError("encode-error");
+    estimateEncodeTime();
   }
 
   function setDecodeMode(mode) {
     state.decodeMode = mode;
     const isPaste = mode === "paste";
+    const sw = $("decode-mode-switch");
+    if (sw) sw.dataset.mode = isPaste ? "text" : "file";
     $("decode-mode-paste").classList.toggle("active", isPaste);
     $("decode-mode-file").classList.toggle("active", !isPaste);
     $("decode-paste-group").classList.toggle("hidden", !isPaste);
     $("decode-file-group").classList.toggle("hidden", isPaste);
+    replayClass(isPaste ? $("decode-paste-group") : $("decode-file-group"), isPaste ? "anim-swap-left" : "anim-swap-right");
     clearError("decode-error");
+    estimateDecodeTime();
   }
 
   function wireDropzone(dropzoneId, inputId, labelId, emptyLabel) {
@@ -364,6 +384,7 @@
     const updateLabel = () => {
       const file = input.files?.[0];
       label.textContent = file ? `${file.name} (${formatBytes(file.size)})` : emptyLabel;
+      dropzone.classList.toggle("has-file", Boolean(file));
     };
 
     input.addEventListener("change", updateLabel);
@@ -972,6 +993,7 @@
     updatePasswordStrengthUI();
     estimateEncodeTime();
     $("encode-file-label").textContent = "Drop a file here or click to browse";
+    $("encode-dropzone").classList.remove("has-file");
     $("encode-result").classList.add("hidden");
     $("many-games-disclaimer").classList.add("hidden");
     $("encode-preview-note").classList.add("hidden");
@@ -1282,6 +1304,7 @@
     $("decode-password").classList.remove("input-attention");
     estimateDecodeTime();
     $("decode-file-label").textContent = "Drop a .pgn file here or click to browse";
+    $("decode-dropzone").classList.remove("has-file");
     $("decode-result").classList.add("hidden");
     clearImagePreview();
     clearError("decode-error");
