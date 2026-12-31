@@ -1,109 +1,188 @@
 # Chess as Storage
 
-Encode any text or file into legal chess games (PGN) and decode them back byte-for-byte — complete with a FastAPI web UI, image previews, optional password encryption, integrity checks, out-of-order multi-game reassembly, and a move-by-move board viewer.
+Convert any text or file into **100% legal chess games (PGN)** and decode them back **byte-for-byte** — with optional encryption, SHA-256 checksums, out-of-order multi-game reassembly, optional Reed-Solomon recovery games, a move-by-move board viewer, and an interactive **How it works** step-by-step visualizer.
 
-## How it works
+> Every piece of metadata (filename, file type, checksum, multi-game ordering, and recovery info) is stored **inside the chess moves themselves** — never just in PGN headers — so sites that rewrite headers or add comments won't break decoding.
 
-Chess as Storage stacks four small, versioned layers. Every piece of metadata lives **inside the chess moves**, never just in PGN headers, so renaming games, editing headers, or adding comments on other sites (like Chess.com or Lichess) will not break decoding.
+## Demo & Screenshots
 
+<!-- Replace these placeholder paths with your own captures when ready. -->
+
+![Chess as Storage demo GIF](docs/demo.gif)
+*Placeholder: animated walkthrough showing Encode → Board Viewer → Decode with missing game recovery.*
+
+| Encode & Recovery | Decode & Image Preview | How it works |
+| :---: | :---: | :---: |
+| ![Encode tab screenshot](docs/encode-tab.png) | ![Decode tab screenshot](docs/decode-tab.png) | ![How it works tab screenshot](docs/how-it-works.png) |
+| *Placeholder: text/file input, clipboard paste, password strength, recovery option.* | *Placeholder: decoded image preview, recovery banner, stats.* | *Placeholder: bit-by-bit byte chips, numbered legal moves, live board.* |
+
+## Features
+
+### Encoding & Decoding
+- **Any text or file type** up to **3 MB** (`MAX_UPLOAD_BYTES`) — supports any language, emoji, images, PDFs, and raw binary.
+- **Metadata inside moves:** filename and MIME type survive rewritten PGN headers and added comments.
+- **Smart compression:** compresses with `zlib` (level 9) **only** when the compressed output is strictly smaller.
+- **Optional encryption:** AES-256-GCM via [`cryptography`](https://pypi.org/project/cryptography/) with PBKDF2-HMAC-SHA256 (**600,000 iterations**). New encrypted files use a compact 53-byte `CHS3` header with a separate keyed 16-byte password-check value inside Game 1 so wrong passwords fail immediately.
+- **Integrity verification:** embeds a **SHA-256** checksum inside the envelope to catch tampering or corruption.
+- **Out-of-order multi-game assembly:** every game carries its own file ID and position inside its moves, so pasted games work in **any order** while missing or foreign-file games are clearly reported.
+- **Optional recovery games (off by default):** powered by [`reedsolo`](https://pypi.org/project/reedsolo/) (`GF(2⁸)` Reed-Solomon erasure coding). Choose **1, 2, or 5** recovery games per block to survive missing or damaged games — including **Game 1**, even for encrypted files.
+- **Full backward compatibility:** decodes every earlier format (`CHP4`, `CHP3`, `CHP2`, `CHP1`, `CHS3`, `CHS2`, `CHS1`, and raw Step 1 `encode_bytes()` PGNs).
+
+### Web UI (No External Libraries)
+- **Three sliding tabs:** **Encode**, **Decode**, and **How it works**, with a calm warm ivory/green theme, smooth transitions, reduced-motion support, and strict Content Security Policy headers.
+- **Input polish:** drag-and-drop, **Ctrl+V** paste for screenshots/copied files, a **Paste from clipboard** button for images, live UTF-8 byte checks, empty-input rejection (while preserving exact spaces in valid messages), and inline image previews before encoding.
+- **Password UX:** show/hide eye toggles on all password fields, confirm-password + minimum 8-character rule + strength meter on Encode only (never enforced on Decode).
+- **Large-file ergonomics:** background jobs with live progress bar, pre-run time estimate, live ETA, and cancel button; 4 KB PGN preview cap for huge outputs; **Copy PGN** fetches full output up to 1 MB and disables gracefully above 1 MB.
+- **Image previews & downloads:** inline previews for verified PNG, JPEG, GIF, and WebP files (never SVG) above the Download button.
+- **Board Viewer:** inline-SVG move-by-move replay with last-move highlights, clickable move list, slider scrubber, speed selector (`0.5×`–`4×`), and keyboard shortcuts (`←`, `→`, `Home`, `End`, `Space`).
+- **Save to Chess.com helper:** copies single games (or numbered games one by one up to 20 games) and opens `https://www.chess.com/analysis` with short instructions. Hidden above 20 games with a note to use **Download .pgn** instead.
+- **Interactive "How it works" tab:** enter **1–8 UTF-8 bytes** (default `"Hi"`) and step through the **real codec functions** move by move — showing each byte as bits, `floor(log₂(n))` bits available, the UCI-sorted numbered legal moves, the chosen move, the live board updating, and decoding back to the exact bytes. Includes **Back**, **Next**, calm **Autoplay** (`1.4s` default, plus `2.2s` and `0.8s`), and quick jumps between Encoding and Decoding.
+
+## Architecture & Flow Diagram
+
+```mermaid
+flowchart TD
+    A["Input: text or file (up to 3 MB)"] --> B["Envelope (CHS2 / CHS3)<br/>chess_storage/envelope.py<br/>• Kind, filename, MIME type, SHA-256<br/>• Optional zlib compression (if smaller)<br/>• Optional AES-256-GCM + PBKDF2-SHA256"]
+    B --> C{"Recovery games?"}
+    C -- "Off (default)" --> D["Packets (CHP3)<br/>chess_storage/packets.py<br/>• 13 B header: attempt, file ID, index, total<br/>• 128 B target chunk/game"]
+    C -- "1, 2, or 5 / block" --> E["Recovery Packets (CHP4)<br/>chess_storage/recovery.py<br/>• Splits into blocks (≤ 255 shards each)<br/>• Adds Reed-Solomon parity games<br/>• 22 B self-describing header + CRC32"]
+    D --> F["Legal-Move Codec<br/>chess_storage/codec.py<br/>• 4 B big-endian length prefix<br/>• Legal moves sorted by UCI<br/>• Stores floor(log₂(n)) bits per move"]
+    E --> F
+    F --> G["Legal Chess Games (PGN)<br/>Parallel encoding via ProcessPoolExecutor"]
+    G --> H["Decode (any order)<br/>• Isolates & drops damaged CHP4 games<br/>• Rebuilds missing data via Reed-Solomon<br/>• Checks password early on Block 1<br/>• Verifies SHA-256 checksum"]
+    H --> I["Exact Original Bytes + Filename"]
 ```
-Original bytes (text or file)
-        │
-        ▼  1. Envelope (CHS2)        chess_storage/envelope.py
-           • Metadata: kind, filename, MIME type
-           • SHA-256 checksum of original bytes
-           • Optional zlib compression (only if strictly smaller)
-           • Optional AES-256-GCM encryption (PBKDF2-SHA256, 600,000 iterations)
-        │
-        ▼  2. Packet framing (CHP1)  chess_storage/packets.py
-           • Splits the envelope into self-contained single-game packets
-           • Stores file ID (4 B), game index (2 B), and total games (2 B)
-        │
-        ▼  3. Legal-move codec       chess_storage/codec.py
-           • 4-byte big-endian byte length prefix
-           • Legal moves sorted by UCI notation
-           • Each move stores floor(log2(n)) bits (0 bits for a forced move)
-           • Unused tail bits are zero-padded and ignored using stored length
-        │
-        ▼  One or more legal chess games (PGN)
-```
+
+## How Encoding & Recovery Work
+
+### 1. Legal-move encoding (`chess_storage/codec.py`)
+1. Prepend a **4-byte big-endian length** so the decoder knows exactly where the data ends and ignores padding bits.
+2. At each board position, list all legal moves and sort them alphabetically by **UCI notation** (`a2a3`, `a2a4`, ...).
+3. With `n` legal moves, store `floor(log₂(n))` bits by choosing the legal move at that index (`0` bits if a move is forced, `1` possible move). Moves at indices `≥ 2^bits` are skipped so every bit sequence maps cleanly and uniquely.
+4. On the final move, any remaining tail bits are right-padded with `0`s. The decoder replays the moves, rebuilds the bits, and stops once `4 + length` bytes are recovered.
+
+### 2. Multi-game packets (`chess_storage/packets.py`)
+Because a chess game can end in checkmate, stalemate, or draw before a file finishes, data is packed into independent single-game packets:
+- **`CHP3` (default, 13-byte header):** stores a 1-byte retry `attempt` right after the magic bytes (so retries diverge on move 1), 4-byte `file_id`, 2-byte `game_index`, and 2-byte `total_games`. Target chunk is **128 bytes/game**.
+- Encoding and decoding run in parallel across up to 12 worker processes (`max(2, min(12, cpus - 2))`) when a job has **24 or more games**.
+
+### 3. Optional Reed-Solomon recovery (`chess_storage/recovery.py`)
+When enabled (`1`, `2`, or `5` recovery games per block):
+- The payload is split into balanced blocks so each block stays within GF(2⁸) Reed-Solomon's **255 shards per block** limit (`data_shards + parity_shards ≤ 255`), using [`reedsolo`](https://pypi.org/project/reedsolo/) (`1.7.0`).
+- Every `CHP4` game (target chunk **119 bytes/game**) carries a **22-byte self-describing header** (`attempt`, `file_id`, `block_index`, `total_blocks`, `shard_index`, `data_shards`, `parity_shards`, `block_data_len`, and a **CRC32** checksum over header + shard payload).
+- Because every game describes itself, recovery works **even if Game 1 is missing or damaged** — including for encrypted files (Block 1 is rebuilt first, and then the `CHS3` password check runs on the recovered header).
+- Any game that fails PGN syntax validation, has an illegal move, is truncated, or fails its CRC32 check is treated as **damaged/missing** and rebuilt from the remaining games in its block.
+- If too many games in a block are lost, decoding fails with a clear error showing **which block failed** and **how many more games are needed**.
 
 ### Backward compatibility
 
-The decoder keeps full read support for older formats without changing the legal-move indexing:
+| Format | Description | Status |
+| :--- | :--- | :--- |
+| **`CHP4` + `CHS3` / `CHS2`** | Self-describing Reed-Solomon recovery blocks with CRC32 | Current (when recovery is `1`, `2`, or `5`) |
+| **`CHP3` + `CHS3` / `CHS2`** | Single-game packets with early retry divergence & `CHS3` early password check | Current (default, recovery off) |
+| **`CHP2` / `CHP1`** | Earlier multi-game packet layouts | Read-only (fully decodable) |
+| **`CHS2` / `CHS1`** | Earlier envelope formats (JSON encryption header / no compression) | Read-only (fully decodable) |
+| **Raw Step 1 `encode_bytes()`** | Plain length-prefixed bitstream with no envelope | Read-only (fully decodable) |
 
-- **`CHP1` + `CHS2`** (current): out-of-order reassembly, missing/foreign game detection, compression, optional encryption, SHA-256 checksum.
-- **`CHS2` without `CHP1`**: single- or continuous multi-game streams with compression, optional encryption, and optional checksum.
-- **`CHS1` (legacy Step 2)**: filename/type envelope without compression, encryption, or checksum.
-- **Raw bytes (legacy Step 1)**: plain `encode_bytes()` output with no envelope at all.
-
-## Project structure
+## Project Structure
 
 ```text
 chess-storage/
 ├── chess_storage/
-│   ├── __init__.py     # Public exports for the core codec
-│   ├── codec.py        # Pure bytes <-> PGN legal-move encoder/decoder
-│   ├── envelope.py     # CHS2/CHS1 metadata, zlib compression, AES-256-GCM, SHA-256
-│   └── packets.py      # CHP1 per-game framing and out-of-order reassembly
+│   ├── __init__.py      # Public codec exports
+│   ├── codec.py         # Pure bytes <-> PGN legal-move encoder/decoder
+│   ├── envelope.py      # CHS3/CHS2/CHS1 metadata, zlib, AES-256-GCM, SHA-256
+│   ├── packets.py       # CHP3/CHP2/CHP1 framing, CHP4 orchestration, streaming I/O
+│   ├── recovery.py      # CHP4 Reed-Solomon block coding (reedsolo) & CRC32
+│   └── trace.py         # Real-codec step tracer for the 'How it works' tab (≤ 8 B)
 ├── app/
-│   ├── main.py         # FastAPI server, API routes, error handlers, replay extraction
+│   ├── main.py          # FastAPI routes, limits, security headers, validation
+│   ├── jobs.py          # Background job runner, progress/ETA, cancel, downloads
 │   └── static/
-│       ├── index.html  # Single-page Encode/Decode UI + Board Viewer
-│       ├── styles.css  # Responsive styling
-│       └── app.js      # Fetch API client, image preview, Chess.com helper, SVG viewer
+│       ├── index.html   # Encode, Decode, and How it works UI
+│       ├── styles.css   # Warm ivory/green responsive styles & transitions
+│       ├── app.js       # API client, clipboard paste, board viewer, How it works
+│       ├── intro.js     # Optional once-per-session canvas intro (Skip / Esc / Replay)
+│       └── processing.js# Canvas animation shown while encoding/decoding
 ├── tests/
-│   ├── test_codec.py   # Core codec round-trips and error handling
-│   └── test_api.py     # Envelope, compression, encryption, checksum, packets, API
-└── requirements.txt    # Pinned Python dependencies
+│   ├── test_codec.py        # Core codec round-trips and error checks
+│   ├── test_api.py          # API, envelopes, encryption, security, jobs, input UX
+│   ├── test_recovery.py     # CHP4 recovery, damage, encryption, multi-block tests
+│   └── test_how_it_works.py # Real-codec trace verification & UI checks
+└── requirements.txt     # Pinned Python dependencies (UTF-8)
 ```
 
-## How to run
+## How to Run
 
-### 1. Set up the environment
+### 1. Set up the virtual environment
 
+**Windows (PowerShell):**
 ```powershell
 python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
-### 2. Run all tests
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
 
+### 2. Run all tests (75 tests)
+
+**Windows (PowerShell):**
 ```powershell
 .venv\Scripts\python -m pytest -v
 ```
 
-### 3. Start the web app
-
-```powershell
-.venv\Scripts\python -m uvicorn app.main:app --reload
+**macOS / Linux:**
+```bash
+.venv/bin/python -m pytest -v
 ```
 
-Open `http://127.0.0.1:8000` in your browser.
+### 3. Start the web app
+
+**Windows (PowerShell):**
+```powershell
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+**macOS / Linux:**
+```bash
+.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Then open `http://127.0.0.1:8000` in your browser. (Add `--reload` during development.)
 
 ### 4. Use the core codec directly from Python
 
 ```python
-from chess_storage import encode_bytes, decode_pgn
+from chess_storage import decode_pgn, encode_bytes
 
 pgn = encode_bytes(b"hello world!")
 assert decode_pgn(pgn) == b"hello world!"
 ```
 
-## Web UI features
+## Measured Performance (3 MB Random Binary)
 
-- **Encode tab:** type text or drop/upload any file, optionally set a password, then preview, copy, download `.pgn`, or click **Save to Chess.com** (copies the PGN, opens `https://www.chess.com/analysis` in a new tab, and walks through paste → load → save → choose a collection; multi-game outputs provide numbered per-game copy buttons).
-- **Board Viewer:** replay encoded games move by move with an inline-SVG board, last-move highlights, clickable move list, slider scrubber, speed selector (`0.5×`–`4×`), and keyboard shortcuts (`←`, `→`, `Home`, `End`, `Space`).
-- **Decode tab:** paste PGN text or upload a `.pgn` file (games can be in **any order**), enter a password if encrypted, view inline previews for text or PNG/JPEG/GIF/WebP images, and download the exact original file with its recovered name and MIME type.
-- **Readable errors:** invalid PGN, illegal moves, out-of-range move indices, missing games, mixed files, wrong passwords, checksum failures, and oversized uploads all return clear messages — never raw tracebacks.
+Tested locally on Python 3.12 with up to 12 worker processes (`incompressible` random bytes, no compression savings):
 
-## Limitations
+| Mode | Blocks | Total Games | PGN Size | Ratio | Encode Time | Decode Time |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recovery off (`CHP3`) | — | 24,578 | 50.6 MB | 16.08× | 262.9 s | 203.2 s |
+| Recovery = 5/block (`CHP4`) | 133 | 33,782 *(33,117 data + 665 recovery)* | 55.1 MB | 17.51× | 276.0 s | 218.8 s *(7 missing, 1 damaged, shuffled)* |
 
-- **High expansion ratio:** encoding arbitrary bytes into legal chess moves expands size by roughly **15–16×** (more for very small inputs because of the envelope, SHA-256 checksum, and packet header overhead). Compression only helps compressible data (text, JSON, logs); random binary, PNG, JPG, and ZIP files do not shrink.
-- **Upload limits:** web uploads are capped at **64 KB** (`MAX_UPLOAD_BYTES`) and PGN inputs at **2 MB** (`MAX_PGN_BYTES`) because pure-Python move generation takes roughly `0.16 s/KB` and expands to ~1 MB of PGN at 64 KB.
-- **Board viewer cap:** for very large multi-game outputs, the interactive viewer displays the **first 20 games** to keep browser payloads fast (all games are still encoded, downloadable, and listed for copying).
-- **Not stealthy steganography:** the generated games are 100% legal, but the move choices look random/unnatural to human players or chess engines.
-- **No password recovery:** encryption uses AES-256-GCM with PBKDF2-HMAC-SHA256 (`600,000` iterations). If you lose the password, the data cannot be recovered.
-- **No SVG image preview:** only PNG, JPEG, GIF, and WebP are previewed inline (detected by file signature) to avoid rendering potentially active SVG content.
-- **Manual Chess.com saving:** the app cannot sign into Chess.com or call private APIs; it copies games one at a time and opens Chess.com's Analysis board so you can save them to a collection yourself.
-- **Single-game packet retries:** in rare cases where a packet happens to hit an early checkmate/stalemate before its bytes finish, the packer splits into one extra smaller game and retries automatically (up to 64 attempts).
+*(Compressible text/logs/JSON are much smaller and faster because `zlib` shrinks them before encoding.)*
+
+## Honest Limitations
+
+- **Large expansion ratio:** raw binary data expands by roughly **16×** (`~17.5×` with `5` recovery games per block), and even more for tiny inputs due to metadata, SHA-256, and packet headers. Compression only helps compressible data (text, JSON, logs); PNG, JPEG, ZIP, and random binary do not shrink.
+- **Slow for large files:** pure-Python legal-move generation (`python-chess`) makes a full **3 MB** incompressible file take **~4–5 minutes to encode** and **~3.5 minutes to decode**, producing **50–55 MB** of PGN text.
+- **Bounded limits:** uploads are capped at **3 MB** (`MAX_UPLOAD_BYTES`), PGN inputs at **96 MB** (`MAX_PGN_BYTES`), HTTP bodies at **96.25 MB**, decompressed output at **32 MB**, and inline text previews at **64 KB**. **How it works** is capped at **8 UTF-8 bytes**.
+- **Manual Chess.com saving:** this app does not log into Chess.com or call private APIs. You copy games one at a time and save them yourself. For **more than 20 games**, the Save to Chess.com button is hidden because saving manually is practically impossible — use **Download .pgn** instead.
+- **Recovery limits are per block:** choosing `1`, `2`, or `5` recovery games protects against losing that many games **within each block** (up to 255 total games per block). Losing more than that inside a single block — or losing every game of a block — makes that block unrecoverable.
+- **Board viewer & preview caps:** to keep the browser responsive, the Board Viewer displays the **first 20 games**, the PGN preview shows the **first 4 KB**, and **Copy PGN** is disabled above **1 MB** (all games are still inside the downloadable `.pgn`).
+- **Not stealthy steganography:** every generated game is 100% legal chess, but move choices look random and unnatural to players or chess engines.
+- **No password recovery:** AES-256-GCM encryption cannot be bypassed; a forgotten password means the data cannot be recovered.
+- **No SVG previews:** inline image previews only render verified PNG, JPEG, GIF, and WebP files to avoid active SVG content.
+- **Single-game packet packing retries:** if a game hits an early checkmate/stalemate before its chunk finishes, the packer tries up to **256** opening-diverging attempts per game and, if needed, splits into smaller chunks (up to **16** split retries).
