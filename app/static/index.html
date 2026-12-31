@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Chess as Storage</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="page-shell">
+    <header class="hero">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">♞</span>
+        <div>
+          <h1>Chess as Storage</h1>
+          <p class="subtitle">Hide any text or file inside legal chess games (PGN) and recover it byte-for-byte.</p>
+        </div>
+      </div>
+    </header>
+
+    <main class="card">
+      <nav class="tabs" role="tablist" aria-label="Mode">
+        <button
+          id="tab-encode"
+          class="tab active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-encode"
+          type="button"
+        >
+          Encode
+        </button>
+        <button
+          id="tab-decode"
+          class="tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-decode"
+          type="button"
+        >
+          Decode
+        </button>
+      </nav>
+
+      <!-- ENCODE TAB -->
+      <section id="panel-encode" class="panel" role="tabpanel" aria-labelledby="tab-encode">
+        <div class="mode-switch" role="group" aria-label="Input type">
+          <button id="encode-mode-text" class="pill active" type="button">Text</button>
+          <button id="encode-mode-file" class="pill" type="button">File</button>
+        </div>
+
+        <form id="encode-form" novalidate>
+          <div id="encode-text-group" class="field-group">
+            <label for="encode-text">Text to encode</label>
+            <textarea
+              id="encode-text"
+              rows="5"
+              placeholder="Type anything — English, Telugu (నమస్కారం), emoji ♟️🎉, code..."
+            ></textarea>
+            <div class="hint" id="encode-text-hint">Max size: 64 KB. Encoded as UTF-8 with metadata stored inside the moves.</div>
+          </div>
+
+          <div id="encode-file-group" class="field-group hidden">
+            <label for="encode-file">Choose a file</label>
+            <div class="dropzone" id="encode-dropzone">
+              <input id="encode-file" type="file" />
+              <div class="dropzone-content">
+                <strong id="encode-file-label">Drop a file here or click to browse</strong>
+                <span id="encode-file-hint">Any file type · Max 64 KB · Filename &amp; type stay inside the encoded moves</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="encode-submit" class="btn btn-primary" type="submit">Encode to PGN</button>
+            <button id="encode-clear" class="btn btn-ghost" type="button">Clear</button>
+          </div>
+        </form>
+
+        <div id="encode-error" class="alert alert-error hidden" role="alert"></div>
+
+        <div id="encode-result" class="result hidden">
+          <div class="result-header">
+            <h2>Encoded PGN</h2>
+            <div class="result-actions">
+              <button id="copy-pgn" class="btn btn-secondary" type="button">Copy PGN</button>
+              <button id="save-chesscom" class="btn btn-secondary" type="button">Save to Chess.com</button>
+              <button id="download-pgn" class="btn btn-primary" type="button">Download .pgn</button>
+            </div>
+          </div>
+
+          <div id="chesscom-steps" class="alert alert-info chesscom-steps hidden" role="status">
+            <strong id="chesscom-steps-title">PGN copied! Save it on Chess.com:</strong>
+            <ol>
+              <li><strong>Paste</strong> the copied PGN into the Analysis board.</li>
+              <li>Click <strong>Load</strong> to import the game.</li>
+              <li>Click <strong>Save</strong>.</li>
+              <li><strong>Choose a collection</strong> to store it in.</li>
+            </ol>
+            <p id="chesscom-steps-note" class="chesscom-note hidden"></p>
+          </div>
+
+          <div id="encode-stats" class="stats-grid"></div>
+
+          <div id="encode-games-section" class="games-section hidden">
+            <div class="games-header">
+              <h3 id="encode-games-title">Games</h3>
+              <span class="hint">Copy and save in order. Paste them back together with a blank line between games to decode.</span>
+            </div>
+            <div id="encode-games-list" class="games-list"></div>
+          </div>
+
+          <pre id="encode-pgn-preview" class="code-box" tabindex="0"></pre>
+        </div>
+      </section>
+
+      <!-- DECODE TAB -->
+      <section id="panel-decode" class="panel hidden" role="tabpanel" aria-labelledby="tab-decode">
+        <div class="mode-switch" role="group" aria-label="PGN source">
+          <button id="decode-mode-paste" class="pill active" type="button">Paste PGN</button>
+          <button id="decode-mode-file" class="pill" type="button">Upload .pgn</button>
+        </div>
+
+        <form id="decode-form" novalidate>
+          <div id="decode-paste-group" class="field-group">
+            <label for="decode-pgn-text">PGN text</label>
+            <textarea
+              id="decode-pgn-text"
+              rows="7"
+              placeholder='Paste one or more legal chess games (headers and comments are ignored)...'
+            ></textarea>
+            <div class="hint" id="decode-text-hint">Max PGN size: 2 MB.</div>
+          </div>
+
+          <div id="decode-file-group" class="field-group hidden">
+            <label for="decode-pgn-file">Choose a .pgn file</label>
+            <div class="dropzone" id="decode-dropzone">
+              <input id="decode-pgn-file" type="file" accept=".pgn,text/plain" />
+              <div class="dropzone-content">
+                <strong id="decode-file-label">Drop a .pgn file here or click to browse</strong>
+                <span id="decode-file-hint">Max 2 MB</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="actions">
+            <button id="decode-submit" class="btn btn-primary" type="submit">Decode PGN</button>
+            <button id="decode-clear" class="btn btn-ghost" type="button">Clear</button>
+          </div>
+        </form>
+
+        <div id="decode-error" class="alert alert-error hidden" role="alert"></div>
+
+        <div id="decode-result" class="result hidden">
+          <div id="decode-image-preview-wrap" class="image-preview-wrap hidden">
+            <img id="decode-image-preview" alt="Decoded image preview" />
+          </div>
+
+          <div class="result-header">
+            <div>
+              <h2>Decoded Output</h2>
+              <p id="decode-meta" class="meta-line"></p>
+            </div>
+            <div class="result-actions">
+              <button id="copy-decoded-text" class="btn btn-secondary hidden" type="button">Copy text</button>
+              <button id="download-decoded" class="btn btn-primary" type="button">Download file</button>
+            </div>
+          </div>
+
+          <div id="decode-stats" class="stats-grid"></div>
+
+          <pre id="decode-text-preview" class="code-box hidden" tabindex="0"></pre>
+          <div id="decode-binary-note" class="alert alert-info hidden"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      Filename and MIME type are packed inside the chess moves themselves, so modified PGN headers won't break decoding.
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

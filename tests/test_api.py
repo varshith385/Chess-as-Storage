@@ -1,0 +1,286 @@
+"""API and envelope tests for the Chess as Storage FastAPI app."""
+
+from __future__ import annotations
+
+import base64
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import MAX_PGN_BYTES, MAX_UPLOAD_BYTES, app
+from chess_storage import encode_bytes
+from chess_storage.envelope import sanitize_filename
+
+client = TestClient(app)
+
+
+def test_index_and_config() -> None:
+    res = client.get("/")
+    assert res.status_code == 200
+    assert "Chess as Storage" in res.text
+
+    cfg = client.get("/api/config")
+    assert cfg.status_code == 200
+    data = cfg.json()
+    assert data["max_upload_bytes"] == MAX_UPLOAD_BYTES
+    assert data["max_pgn_bytes"] == MAX_PGN_BYTES
+
+
+def test_encode_and_decode_text_round_trip() -> None:
+    message = "నమస్కారం! hello world ♟️🎉"
+    enc = client.post("/api/encode", data={"mode": "text", "text": message})
+    assert enc.status_code == 200
+    enc_json = enc.json()
+    assert enc_json["kind"] == "text"
+    assert enc_json["pgn_filename"] == "message.pgn"
+    stats = enc_json["stats"]
+    assert stats["original_size"] == len(message.encode("utf-8"))
+    assert stats["pgn_size"] == len(enc_json["pgn"].encode("utf-8"))
+    assert stats["expansion_ratio"] > 0
+    assert stats["move_count"] > 0
+    assert stats["full_moves"] >= 1
+    assert stats["game_count"] >= 1
+
+    dec = client.post("/api/decode", data={"pgn_text": enc_json["pgn"]})
+    assert dec.status_code == 200
+    dec_json = dec.json()
+    assert dec_json["has_envelope"] is True
+    assert dec_json["kind"] == "text"
+    assert dec_json["filename"] == "message.txt"
+    assert dec_json["content_type"] == "text/plain; charset=utf-8"
+    assert dec_json["is_text"] is True
+    assert dec_json["text_preview"] == message
+    assert base64.b64decode(dec_json["data_base64"]) == message.encode("utf-8")
+
+
+def test_encode_empty_text() -> None:
+    enc = client.post("/api/encode", data={"mode": "text", "text": ""})
+    assert enc.status_code == 200
+    enc_json = enc.json()
+    assert enc_json["stats"]["original_size"] == 0
+    assert enc_json["stats"]["expansion_ratio"] is None
+
+    dec = client.post("/api/decode", data={"pgn_text": enc_json["pgn"]})
+    assert dec.status_code == 200
+    dec_json = dec.json()
+    assert dec_json["text_preview"] == ""
+    assert dec_json["stats"]["original_size"] == 0
+
+
+def test_file_metadata_survives_rewritten_pgn_headers() -> None:
+    payload = b"\x89PNG\r\n\x1a\n" + os.urandom(300)
+    original_name = "secret-diagram.png"
+    original_type = "image/png"
+
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": (original_name, payload, original_type)},
+    )
+    assert enc.status_code == 200
+    pgn = enc.json()["pgn"]
+    assert enc.json()["pgn_filename"] == "secret-diagram.pgn"
+
+    # Confirm filename and MIME type are NOT leaked into the PGN text/headers.
+    assert original_name not in pgn
+    assert original_type not in pgn
+
+    # Replace every header line with completely different headers (as chess sites do).
+    rewritten_games = []
+    for block in pgn.strip().split("\n\n[Event"):
+        if not block.startswith("[Event"):
+            block = "[Event" + block
+        _, movetext = block.split("\n\n", 1)
+        rewritten_games.append(
+            '[Event "Rewritten Elsewhere"]\n'
+            '[White "Player One"]\n'
+            '[Black "Player Two"]\n'
+            '[Result "*"]\n\n'
+            f"{movetext} {{added comment}}"
+        )
+    rewritten_pgn = "\n\n".join(rewritten_games)
+
+    dec = client.post(
+        "/api/decode",
+        files={"pgn_file": ("renamed.pgn", rewritten_pgn.encode("utf-8"), "text/plain")},
+    )
+    assert dec.status_code == 200
+    dec_json = dec.json()
+    assert dec_json["has_envelope"] is True
+    assert dec_json["kind"] == "file"
+    assert dec_json["filename"] == original_name
+    assert dec_json["content_type"] == original_type
+    assert dec_json["is_image"] is True
+    assert dec_json["image_media_type"] == "image/png"
+    assert dec_json["is_text"] is False
+    assert dec_json["text_preview"] is None
+    assert base64.b64decode(dec_json["data_base64"]) == payload
+
+
+def test_decode_raw_step1_pgn_without_envelope() -> None:
+    pgn = encode_bytes(b"hello world!")
+    dec = client.post("/api/decode", data={"pgn_text": pgn})
+    assert dec.status_code == 200
+    dec_json = dec.json()
+    assert dec_json["has_envelope"] is False
+    assert dec_json["is_text"] is True
+    assert dec_json["text_preview"] == "hello world!"
+    assert dec_json["filename"] == "decoded.txt"
+
+
+def test_filename_sanitization() -> None:
+    assert sanitize_filename("../../etc/passwd") == "passwd"
+    assert sanitize_filename(r"C:\secret\folder\report.pdf") == "report.pdf"
+    assert sanitize_filename('bad:"name"?.txt') == "bad_name_.txt"
+    assert sanitize_filename("   ", default="fallback.bin") == "fallback.bin"
+
+
+def test_upload_and_pgn_limits() -> None:
+    too_big = b"x" * (MAX_UPLOAD_BYTES + 1)
+    res_file = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("big.bin", too_big, "application/octet-stream")},
+    )
+    assert res_file.status_code == 413
+    assert "Traceback" not in res_file.text
+    assert "limit" in res_file.json()["detail"].lower()
+
+    res_text = client.post(
+        "/api/encode",
+        data={"mode": "text", "text": "a" * (MAX_UPLOAD_BYTES + 1)},
+    )
+    assert res_text.status_code == 413
+    assert "Traceback" not in res_text.text
+
+    res_pgn = client.post(
+        "/api/decode",
+        data={"pgn_text": " " * (MAX_PGN_BYTES + 1)},
+    )
+    assert res_pgn.status_code == 413
+    assert "Traceback" not in res_pgn.text
+
+    res_pgn_file = client.post(
+        "/api/decode",
+        files={"pgn_file": ("huge.pgn", b"a" * (MAX_PGN_BYTES + 1), "text/plain")},
+    )
+    assert res_pgn_file.status_code == 413
+    assert "Traceback" not in res_pgn_file.text
+
+
+def test_readable_error_responses() -> None:
+    missing_file = client.post("/api/encode", data={"mode": "file"})
+    assert missing_file.status_code == 400
+    assert "choose a file" in missing_file.json()["detail"].lower()
+
+    bad_mode = client.post("/api/encode", data={"mode": "invalid"})
+    assert bad_mode.status_code == 400
+
+    empty_pgn = client.post("/api/decode", data={"pgn_text": "   "})
+    assert empty_pgn.status_code == 400
+    assert "paste pgn" in empty_pgn.json()["detail"].lower()
+
+    corrupt_pgn = client.post("/api/decode", data={"pgn_text": "1. e4 Zz99 *"})
+    assert corrupt_pgn.status_code == 400
+    assert "unexpected token" in corrupt_pgn.json()["detail"].lower()
+    assert "Traceback" not in corrupt_pgn.text
+
+    illegal_pgn = client.post("/api/decode", data={"pgn_text": "1. e4 e5 2. Ke8 *"})
+    assert illegal_pgn.status_code == 400
+    assert "damaged pgn" in illegal_pgn.json()["detail"].lower()
+    assert "Traceback" not in illegal_pgn.text
+
+    bad_utf8 = client.post(
+        "/api/decode",
+        files={"pgn_file": ("bad.pgn", b"\xff\xfe\x00\x80", "text/plain")},
+    )
+    assert bad_utf8.status_code == 400
+    assert "utf-8" in bad_utf8.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    "filename,content_type,payload,expected_type",
+    [
+        ("pic.png", "image/png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png"),
+        ("pic.jpg", "image/jpeg", b"\xff\xd8\xff\xe0" + b"\x00" * 16, "image/jpeg"),
+        ("pic.gif", "image/gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00;", "image/gif"),
+        ("pic.webp", "image/webp", b"RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp"),
+    ],
+)
+def test_decode_detects_previewable_images(
+    filename: str, content_type: str, payload: bytes, expected_type: str
+) -> None:
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": (filename, payload, content_type)},
+    )
+    assert enc.status_code == 200
+    dec = client.post("/api/decode", data={"pgn_text": enc.json()["pgn"]})
+    assert dec.status_code == 200
+    data = dec.json()
+    assert data["is_image"] is True
+    assert data["image_media_type"] == expected_type
+    assert data["is_text"] is False
+    assert base64.b64decode(data["data_base64"]) == payload
+
+
+def test_decode_does_not_preview_svg_or_text_as_image() -> None:
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    enc_svg = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("icon.svg", svg, "image/svg+xml")},
+    )
+    dec_svg = client.post("/api/decode", data={"pgn_text": enc_svg.json()["pgn"]})
+    assert dec_svg.status_code == 200
+    assert dec_svg.json()["is_image"] is False
+    assert dec_svg.json()["image_media_type"] is None
+    assert dec_svg.json()["is_text"] is True
+
+    # A fake PNG (plain text renamed to .png) should not be flagged as a previewable image.
+    enc_fake = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("not-a-pic.png", b"actually just text", "image/png")},
+    )
+    dec_fake = client.post("/api/decode", data={"pgn_text": enc_fake.json()["pgn"]})
+    assert dec_fake.status_code == 200
+    assert dec_fake.json()["is_image"] is False
+    assert dec_fake.json()["image_media_type"] is None
+
+
+def test_multi_game_list_and_rejoin_round_trip() -> None:
+    payload = os.urandom(900)
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("bundle.bin", payload, "application/octet-stream")},
+    )
+    assert enc.status_code == 200
+    enc_json = enc.json()
+    games = enc_json["games"]
+    assert isinstance(games, list)
+    assert len(games) >= 3
+    assert len(games) == enc_json["stats"]["game_count"]
+
+    # Simulate copying games 1..N from Chess.com and pasting back in order.
+    for separator in ("\n\n", "\n"):
+        rejoined = separator.join(games)
+        dec = client.post("/api/decode", data={"pgn_text": rejoined})
+        assert dec.status_code == 200
+        dec_json = dec.json()
+        assert dec_json["filename"] == "bundle.bin"
+        assert dec_json["content_type"] == "application/octet-stream"
+        assert base64.b64decode(dec_json["data_base64"]) == payload
+
+
+def test_ui_contains_image_preview_above_download_and_chesscom_button() -> None:
+    html = client.get("/").text
+    preview_pos = html.index('id="decode-image-preview"')
+    download_pos = html.index('id="download-decoded"')
+    assert preview_pos < download_pos
+    assert 'id="save-chesscom"' in html
+    assert 'id="encode-games-list"' in html
+
