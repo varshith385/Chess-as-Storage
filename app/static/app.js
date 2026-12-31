@@ -498,6 +498,8 @@
       if (data.compressed) flags.push("compressed");
       if (data.encrypted) flags.push("encrypted");
       if (data.checksum_verified) flags.push("checksum verified ✓");
+      if (data.file_id) flags.push(`file ID ${data.file_id}`);
+      if (data.reordered) flags.push("reordered automatically");
       const flagText = flags.length ? ` · ${flags.join(" · ")}` : "";
       $("decode-meta").textContent =
         `${data.filename} · ${data.content_type}${flagText} · ${metaSource}`;

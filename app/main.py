@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from chess_storage import ChessStorageError, decode_pgn, encode_bytes
+from chess_storage import ChessStorageError
 from chess_storage.envelope import (
     DecryptionError,
     PasswordRequiredError,
@@ -26,6 +26,7 @@ from chess_storage.envelope import (
     unwrap_payload,
     wrap_payload_with_info,
 )
+from chess_storage.packets import decode_packet_pgn, encode_to_packet_pgn
 
 logger = logging.getLogger(__name__)
 
@@ -215,13 +216,15 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         password=password,
     )
 
-    pgn = await run_in_threadpool(encode_bytes, wrapped.bytes_data)
-    games = await run_in_threadpool(_split_pgn_games, pgn)
+    pgn, games, file_id = await run_in_threadpool(
+        encode_to_packet_pgn, wrapped.bytes_data
+    )
     stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
 
     return {
         "pgn": pgn,
         "games": games,
+        "file_id": file_id,
         "pgn_filename": _pgn_download_name(filename, mode),
         "filename": filename,
         "content_type": content_type,
@@ -293,7 +296,7 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
             detail="Please paste PGN text or upload a .pgn file to decode.",
         )
 
-    decoded_raw = await run_in_threadpool(decode_pgn, source_pgn)
+    decoded_raw, packet_info = await run_in_threadpool(decode_packet_pgn, source_pgn)
     envelope = await run_in_threadpool(unwrap_payload, decoded_raw, password=password)
     stats = await run_in_threadpool(
         inspect_pgn, source_pgn, original_size=len(envelope.data)
@@ -313,6 +316,8 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         "encrypted": envelope.encrypted,
         "checksum_verified": envelope.checksum_verified,
         "sha256": envelope.sha256,
+        "file_id": packet_info.file_id if packet_info else None,
+        "reordered": packet_info.reordered if packet_info else False,
         "stored_size": envelope.stored_size,
         "envelope_version": envelope.envelope_version,
         "is_image": is_image,

@@ -360,7 +360,7 @@ def test_corrupted_compressed_payload_raises_error() -> None:
 
 
 def test_encryption_round_trip_hides_metadata_and_checks_password() -> None:
-    from chess_storage import decode_pgn
+    from chess_storage.packets import decode_packet_pgn
 
     secret_name = "top-secret-notes.txt"
     secret_body = ("very secret " * 60).encode("utf-8")
@@ -377,7 +377,7 @@ def test_encryption_round_trip_hides_metadata_and_checks_password() -> None:
     assert j_enc["compressed"] is True
 
     # Decoded raw bytes must NOT reveal the filename or plaintext before decryption.
-    raw_decoded = decode_pgn(j_enc["pgn"])
+    raw_decoded, _ = decode_packet_pgn(j_enc["pgn"])
     assert secret_name.encode("utf-8") not in raw_decoded
     assert b"very secret" not in raw_decoded
 
@@ -408,13 +408,14 @@ def test_encryption_round_trip_hides_metadata_and_checks_password() -> None:
 
 
 def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
-    from chess_storage import decode_pgn
+    from chess_storage.packets import decode_packet_pgn
 
     enc = client.post(
         "/api/encode",
         data={"mode": "text", "text": "tamper test", "password": "pw123"},
     )
-    raw = bytearray(decode_pgn(enc.json()["pgn"]))
+    raw_bytes, _ = decode_packet_pgn(enc.json()["pgn"])
+    raw = bytearray(raw_bytes)
     # Flip the last byte of the AES-GCM ciphertext/tag.
     raw[-1] ^= 0x01
     tampered_pgn = encode_bytes(bytes(raw))
@@ -429,7 +430,7 @@ def test_encrypted_envelope_rejects_tampered_ciphertext_or_header() -> None:
 
 def test_checksum_verified_and_detects_tampering() -> None:
     import hashlib
-    from chess_storage import decode_pgn
+    from chess_storage.packets import decode_packet_pgn
 
     payload = b"Integrity matters!"
     enc = client.post("/api/encode", data={"mode": "text", "text": payload.decode()})
@@ -443,13 +444,84 @@ def test_checksum_verified_and_detects_tampering() -> None:
     assert dec.json()["sha256"] == expected_sha
 
     # Flip one byte inside the decoded CHS2 payload while keeping syntax/lengths valid.
-    raw = bytearray(decode_pgn(enc.json()["pgn"]))
+    raw_bytes, _ = decode_packet_pgn(enc.json()["pgn"])
+    raw = bytearray(raw_bytes)
     raw[-1] ^= 0x01
     tampered_pgn = encode_bytes(bytes(raw))
 
     bad = client.post("/api/decode", data={"pgn_text": tampered_pgn})
     assert bad.status_code == 400
     assert "checksum mismatch" in bad.json()["detail"].lower()
+
+
+def test_multi_game_packets_any_order_missing_and_foreign() -> None:
+    payload_a = os.urandom(600)
+    enc_a = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("alpha.bin", payload_a, "application/octet-stream")},
+    )
+    assert enc_a.status_code == 200
+    games_a = enc_a.json()["games"]
+    file_id_a = enc_a.json()["file_id"]
+    assert len(games_a) >= 3
+    assert len(file_id_a) == 8
+
+    # Scrub Round headers to prove ordering comes strictly from inside the moves.
+    scrambled = [
+        g.replace(f'[Round "{i}"]', '[Round "99"]', 1)
+        for i, g in enumerate(games_a, start=1)
+    ]
+    scrambled.reverse()
+
+    dec_ok = client.post("/api/decode", data={"pgn_text": "\n\n".join(scrambled)})
+    assert dec_ok.status_code == 200
+    j_ok = dec_ok.json()
+    assert j_ok["file_id"] == file_id_a
+    assert j_ok["reordered"] is True
+    assert j_ok["checksum_verified"] is True
+    assert base64.b64decode(j_ok["data_base64"]) == payload_a
+
+    # Missing game 2 should be reported explicitly by number.
+    missing_one = [games_a[0]] + games_a[2:]
+    dec_missing = client.post(
+        "/api/decode", data={"pgn_text": "\n\n".join(missing_one)}
+    )
+    assert dec_missing.status_code == 400
+    detail_missing = dec_missing.json()["detail"].lower()
+    assert "missing game" in detail_missing
+    assert "2" in detail_missing
+    assert file_id_a in detail_missing
+
+    # Duplicate identical game should still succeed cleanly.
+    with_dup = [games_a[0], games_a[0]] + games_a[1:]
+    dec_dup = client.post("/api/decode", data={"pgn_text": "\n\n".join(with_dup)})
+    assert dec_dup.status_code == 200
+    assert base64.b64decode(dec_dup.json()["data_base64"]) == payload_a
+
+    # Mixing in a game from a different file must be rejected clearly.
+    enc_b = client.post(
+        "/api/encode",
+        data={"mode": "text", "text": "different file"},
+    )
+    file_id_b = enc_b.json()["file_id"]
+    mixed = [games_a[0], enc_b.json()["games"][0]] + games_a[1:]
+    dec_mixed = client.post("/api/decode", data={"pgn_text": "\n\n".join(mixed)})
+    assert dec_mixed.status_code == 400
+    detail_mixed = dec_mixed.json()["detail"].lower()
+    assert "different files" in detail_mixed
+    assert file_id_a in detail_mixed
+    assert file_id_b in detail_mixed
+
+
+def test_legacy_continuous_multi_game_pgn_still_decodes() -> None:
+    payload = os.urandom(900)
+    legacy_pgn = encode_bytes(payload)
+    dec = client.post("/api/decode", data={"pgn_text": legacy_pgn})
+    assert dec.status_code == 200
+    assert dec.json()["file_id"] is None
+    assert base64.b64decode(dec.json()["data_base64"]) == payload
+
 
 
 
