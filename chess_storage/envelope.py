@@ -13,30 +13,36 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 import zlib
 
-import chess.pgn
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from .codec import ChessStorageError, CorruptedPGNError
+from .codec import ChessStorageError, CorruptedPGNError, read_game_silent
 
-# CHS1 is kept read-only for backward compatibility; CHS2 adds compression & encryption.
+# CHS1 is kept read-only for backward compatibility; CHS2 adds compression, encryption & checksum.
 LEGACY_ENVELOPE_MAGIC = b"CHS1"
 ENVELOPE_MAGIC = b"CHS2"
 _META_LENGTH_BYTES = 4
 _HEADER_BYTES = len(ENVELOPE_MAGIC) + _META_LENGTH_BYTES
 
-# Protects the decoder against zip/zlib decompression bombs.
-MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+# 2 MB allows up to 32x compression on a 64 KB upload while limiting bomb amplification.
+MAX_DECOMPRESSED_BYTES = 2 * 1024 * 1024
 
 # OWASP-recommended iteration count for PBKDF2-HMAC-SHA256.
 _KDF_NAME = "pbkdf2-sha256"
 _KDF_ITERATIONS = 600_000
 _MIN_KDF_ITERATIONS = 10_000
-_MAX_KDF_ITERATIONS = 5_000_000
+_MAX_KDF_ITERATIONS = 1_000_000
+MAX_PASSWORD_BYTES = 1024
 _SALT_BYTES = 16
 _NONCE_BYTES = 12
+
+_MAX_CONTENT_TYPE_LEN = 128
+_CONTENT_TYPE_RE = re.compile(
+    r"^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,63}"
+    r"(?:\s*;\s*charset=[a-zA-Z0-9._-]{1,32})?$"
+)
 
 
 class PasswordRequiredError(ChessStorageError):
@@ -99,6 +105,16 @@ def sanitize_filename(filename: str, default: str = "file.bin") -> str:
     return name[:200] if name else default
 
 
+def sanitize_content_type(content_type: str) -> str:
+    """Validate and bound MIME type metadata to a safe type/subtype token."""
+    cleaned = (content_type or "").strip()
+    if not cleaned or len(cleaned) > _MAX_CONTENT_TYPE_LEN:
+        return "application/octet-stream"
+    if not _CONTENT_TYPE_RE.match(cleaned):
+        return "application/octet-stream"
+    return cleaned
+
+
 def is_previewable_utf8(data: bytes) -> bool:
     if b"\x00" in data:
         return False
@@ -109,14 +125,24 @@ def is_previewable_utf8(data: bytes) -> bool:
     return True
 
 
+def _validate_password_length(password: str) -> bytes:
+    pw_bytes = password.encode("utf-8")
+    if len(pw_bytes) > MAX_PASSWORD_BYTES:
+        raise ChessStorageError(
+            f"Password is too long ({len(pw_bytes)} bytes). Maximum is {MAX_PASSWORD_BYTES} bytes."
+        )
+    return pw_bytes
+
+
 def _derive_key(password: str, salt: bytes, iterations: int) -> bytes:
+    pw_bytes = _validate_password_length(password)
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=32,
         salt=salt,
         iterations=iterations,
     )
-    return kdf.derive(password.encode("utf-8"))
+    return kdf.derive(pw_bytes)
 
 
 def _decompress_safely(body: bytes) -> bytes:
@@ -167,10 +193,10 @@ def wrap_payload_with_info(
     safe_name = sanitize_filename(
         filename, default="message.txt" if kind == "text" else "file.bin"
     )
-    safe_type = (
-        (content_type or "application/octet-stream").strip()
-        or "application/octet-stream"
-    )
+    safe_type = sanitize_content_type(content_type)
+
+    if password:
+        _validate_password_length(password)
 
     checksum = hashlib.sha256(data).hexdigest()
 
@@ -346,7 +372,7 @@ def _unwrap_inner_v2(
     return EnvelopeData(
         kind=kind,
         filename=sanitize_filename(str(meta["filename"]), default=default_name),
-        content_type=str(meta["content_type"]) or "application/octet-stream",
+        content_type=sanitize_content_type(str(meta["content_type"])),
         data=payload,
         has_envelope=True,
         compressed=compressed,
@@ -395,7 +421,7 @@ def unwrap_payload(
             return EnvelopeData(
                 kind=kind,
                 filename=sanitize_filename(str(meta["filename"]), default=default_name),
-                content_type=str(meta["content_type"]) or "application/octet-stream",
+                content_type=sanitize_content_type(str(meta["content_type"])),
                 data=body,
                 has_envelope=True,
                 compressed=False,
@@ -437,7 +463,7 @@ def inspect_pgn(pgn_text: str, *, original_size: int) -> PgnStats:
     move_count = 0
     full_moves = 0
 
-    while (game := chess.pgn.read_game(stream)) is not None:
+    while (game := read_game_silent(stream)) is not None:
         game_count += 1
         plies = sum(1 for _ in game.mainline_moves())
         move_count += plies

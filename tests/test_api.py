@@ -542,6 +542,197 @@ def test_encode_returns_board_viewer_replays() -> None:
     assert 'id="viewer-play"' in html
 
 
+def test_legacy_chp1_packets_still_decode() -> None:
+    import json
+
+    meta = json.dumps(
+        {
+            "kind": "text",
+            "filename": "old-packet.txt",
+            "content_type": "text/plain; charset=utf-8",
+            "compressed": False,
+        }
+    ).encode("utf-8")
+    payload = b"legacy CHP1 packet round-trip!"
+    env = b"CHS2" + len(meta).to_bytes(4, "big") + meta + payload
+    fid = b"\xde\xad\xbe\xef"
+    mid = len(env) // 2
+    p1 = b"CHP1" + fid + (1).to_bytes(2, "big") + (2).to_bytes(2, "big") + env[:mid]
+    p2 = b"CHP1" + fid + (2).to_bytes(2, "big") + (2).to_bytes(2, "big") + env[mid:]
+
+    # Feed in reverse order (game 2, then game 1).
+    rejoined = encode_bytes(p2).strip() + "\n\n" + encode_bytes(p1).strip()
+    dec = client.post("/api/decode", data={"pgn_text": rejoined})
+    assert dec.status_code == 200
+    j = dec.json()
+    assert j["file_id"] == "deadbeef"
+    assert j["reordered"] is True
+    assert j["text_preview"] == payload.decode("utf-8")
+
+
+def test_large_random_payload_packs_reliably_in_chp2() -> None:
+    payload = os.urandom(8192)
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("eight-kb.bin", payload, "application/octet-stream")},
+    )
+    assert enc.status_code == 200
+    j = enc.json()
+    assert len(j["games"]) >= 40
+    dec = client.post("/api/decode", data={"pgn_text": j["pgn"]})
+    assert dec.status_code == 200
+    assert base64.b64decode(dec.json()["data_base64"]) == payload
+
+
+def test_security_headers_present() -> None:
+    for path in ("/", "/api/config"):
+        res = client.get(path)
+        assert res.status_code == 200
+        assert "default-src 'self'" in res.headers["content-security-policy"]
+        assert "img-src 'self' blob:" in res.headers["content-security-policy"]
+        assert "script-src 'self'" in res.headers["content-security-policy"]
+        assert res.headers["x-content-type-options"] == "nosniff"
+        assert res.headers["x-frame-options"] == "DENY"
+        assert res.headers["referrer-policy"] == "no-referrer"
+
+
+def test_decompression_bomb_rejected_and_large_text_skips_preview() -> None:
+    import json
+    import zlib
+    from chess_storage.envelope import MAX_DECOMPRESSED_BYTES
+
+    bomb = zlib.compress(b"\x00" * (MAX_DECOMPRESSED_BYTES + 1024), level=9)
+    meta = json.dumps(
+        {
+            "kind": "file",
+            "filename": "bomb.bin",
+            "content_type": "application/octet-stream",
+            "compressed": True,
+        }
+    ).encode("utf-8")
+    env = b"CHS2" + len(meta).to_bytes(4, "big") + meta + bomb
+    pgn = encode_bytes(env)
+    res = client.post("/api/decode", data={"pgn_text": pgn})
+    assert res.status_code == 400
+    assert "safety limit" in res.json()["detail"].lower()
+
+    # Valid text larger than MAX_TEXT_PREVIEW_BYTES (256 KB) still decodes safely without text_preview.
+    big_text = b"A" * (300 * 1024)
+    big_z = zlib.compress(big_text, level=9)
+    meta_text = json.dumps(
+        {
+            "kind": "text",
+            "filename": "big.txt",
+            "content_type": "text/plain; charset=utf-8",
+            "compressed": True,
+        }
+    ).encode("utf-8")
+    env_text = b"CHS2" + len(meta_text).to_bytes(4, "big") + meta_text + big_z
+    res_text = client.post("/api/decode", data={"pgn_text": encode_bytes(env_text)})
+    assert res_text.status_code == 200
+    j_text = res_text.json()
+    assert j_text["is_text"] is False
+    assert j_text["text_preview"] is None
+    assert base64.b64decode(j_text["data_base64"]) == big_text
+
+
+def test_kdf_iteration_cap_and_password_length_limit() -> None:
+    import json
+    from chess_storage.envelope import MAX_PASSWORD_BYTES
+
+    bad_meta = json.dumps(
+        {
+            "encrypted": True,
+            "kdf": "pbkdf2-sha256",
+            "kdf_iters": 5_000_000,
+            "salt": base64.b64encode(b"\x01" * 16).decode("ascii"),
+            "nonce": base64.b64encode(b"\x02" * 12).decode("ascii"),
+        }
+    ).encode("utf-8")
+    env = b"CHS2" + len(bad_meta).to_bytes(4, "big") + bad_meta + b"\x00" * 32
+    res = client.post("/api/decode", data={"pgn_text": encode_bytes(env), "password": "pw"})
+    assert res.status_code == 400
+    assert "iteration count" in res.json()["detail"].lower()
+
+    long_pw = "x" * (MAX_PASSWORD_BYTES + 1)
+    enc_res = client.post("/api/encode", data={"mode": "text", "text": "hi", "password": long_pw})
+    assert enc_res.status_code == 400
+    assert "password is too long" in enc_res.json()["detail"].lower()
+
+    dec_res = client.post("/api/decode", data={"pgn_text": "1. e4 *", "password": long_pw})
+    assert dec_res.status_code == 400
+    assert "password is too long" in dec_res.json()["detail"].lower()
+
+
+def test_multipart_field_flood_and_body_limit() -> None:
+    from app.main import MAX_HTTP_BODY_BYTES
+
+    # Too many fields in a single multipart form request
+    many_fields = {f"extra_{i}": "v" for i in range(15)}
+    many_fields["mode"] = "text"
+    many_fields["text"] = "hi"
+    res_flood = client.post("/api/encode", data=many_fields)
+    assert res_flood.status_code == 400
+
+    # Raw HTTP body exceeding MAX_HTTP_BODY_BYTES rejected before parsing
+    res_big = client.post(
+        "/api/encode",
+        content=b"x" * (MAX_HTTP_BODY_BYTES + 1024),
+        headers={"content-type": "application/octet-stream"},
+    )
+    assert res_big.status_code == 413
+
+
+def test_chess_pgn_does_not_log_sensitive_headers_on_error() -> None:
+    import logging
+
+    captured: list[str] = []
+
+    class CaptureHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    pgn_logger = logging.getLogger("chess.pgn")
+    handler = CaptureHandler()
+    pgn_logger.addHandler(handler)
+    old_level = pgn_logger.level
+    pgn_logger.setLevel(logging.DEBUG)
+    try:
+        res = client.post(
+            "/api/decode",
+            data={
+                "pgn_text": '[Event "SecretEvent"]\n[White "super-secret-header"]\n\n1. e4 e5 2. Ke8 *'
+            },
+        )
+        assert res.status_code == 400
+        assert not any("super-secret-header" in msg for msg in captured)
+        assert not captured
+    finally:
+        pgn_logger.removeHandler(handler)
+        pgn_logger.setLevel(old_level)
+
+
+def test_content_type_sanitization() -> None:
+    from chess_storage.envelope import sanitize_content_type
+
+    assert sanitize_content_type("image/png") == "image/png"
+    assert sanitize_content_type("text/plain; charset=utf-8") == "text/plain; charset=utf-8"
+    assert sanitize_content_type("text/html\r\nX-Injected: 1") == "application/octet-stream"
+    assert sanitize_content_type("not-a-mime-type") == "application/octet-stream"
+    assert sanitize_content_type("image/" + "a" * 200) == "application/octet-stream"
+
+    # httpx2 itself blocks CRLF in outgoing multipart headers, so send an invalid MIME token.
+    enc = client.post(
+        "/api/encode",
+        data={"mode": "file"},
+        files={"file": ("weird.bin", b"abc", "not-a-valid-mime; foo=bar")},
+    )
+    assert enc.status_code == 200
+    assert enc.json()["content_type"] == "application/octet-stream"
+
+
+
 
 
 

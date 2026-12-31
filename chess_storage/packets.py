@@ -1,4 +1,4 @@
-"""Self-contained per-game packet framing (CHP1) stored inside chess moves."""
+"""Self-contained per-game packet framing (CHP2/CHP1) stored inside chess moves."""
 
 from __future__ import annotations
 
@@ -8,28 +8,32 @@ import io
 import math
 import os
 
-import chess.pgn
-
 from .codec import (
     CorruptedPGNError,
     IncompletePGNError,
     _validate_pgn_syntax,
     decode_pgn,
-    encode_bytes,
+    encode_bytes_single_game,
+    read_game_silent,
 )
 
-# Packet header embedded inside each game's moves so reordering/missing/foreign
-# games are detected even if PGN headers are stripped or rewritten elsewhere.
-PACKET_MAGIC = b"CHP1"
+# CHP1 (12-byte header) is kept read-only for backward compatibility.
+# CHP2 adds a 1-byte per-game attempt nonce so a rare early checkmate/draw
+# only retries that single game instead of re-encoding every game in the file.
+LEGACY_PACKET_MAGIC = b"CHP1"
+PACKET_MAGIC = b"CHP2"
 _FILE_ID_BYTES = 4
 _INDEX_BYTES = 2
 _TOTAL_BYTES = 2
-PACKET_HEADER_BYTES = len(PACKET_MAGIC) + _FILE_ID_BYTES + _INDEX_BYTES + _TOTAL_BYTES
+_ATTEMPT_BYTES = 1
+_LEGACY_HEADER_BYTES = len(LEGACY_PACKET_MAGIC) + _FILE_ID_BYTES + _INDEX_BYTES + _TOTAL_BYTES
+PACKET_HEADER_BYTES = _LEGACY_HEADER_BYTES + _ATTEMPT_BYTES
 
-# Typical games hold ~200+ bytes; 160 keeps almost every packet in a single game.
+# Typical random games fit ~200+ bytes; 160 keeps almost every game in 1–2 attempts.
 DEFAULT_TARGET_CHUNK_BYTES = 160
 _MAX_GAMES = (1 << (_TOTAL_BYTES * 8)) - 1
-_MAX_SPLIT_RETRIES = 64
+_MAX_ATTEMPTS_PER_GAME = 256
+_MAX_SPLIT_RETRIES = 16
 
 
 @dataclass(frozen=True)
@@ -61,24 +65,20 @@ def _split_even(data: bytes, parts: int) -> list[bytes]:
     return chunks
 
 
-def _count_games(pgn_text: str) -> int:
-    stream = io.StringIO(pgn_text)
-    count = 0
-    while chess.pgn.read_game(stream) is not None:
-        count += 1
-    return count
-
-
 def _parse_packet(raw: bytes) -> _ParsedPacket | None:
-    if not raw.startswith(PACKET_MAGIC) or len(raw) < PACKET_HEADER_BYTES:
+    if raw.startswith(PACKET_MAGIC) and len(raw) >= PACKET_HEADER_BYTES:
+        header_len = PACKET_HEADER_BYTES
+    elif raw.startswith(LEGACY_PACKET_MAGIC) and len(raw) >= _LEGACY_HEADER_BYTES:
+        header_len = _LEGACY_HEADER_BYTES
+    else:
         return None
+
     offset = len(PACKET_MAGIC)
     file_id = raw[offset : offset + _FILE_ID_BYTES].hex()
     offset += _FILE_ID_BYTES
     game_index = int.from_bytes(raw[offset : offset + _INDEX_BYTES], "big")
     offset += _INDEX_BYTES
     total_games = int.from_bytes(raw[offset : offset + _TOTAL_BYTES], "big")
-    offset += _TOTAL_BYTES
 
     if total_games < 1 or not (1 <= game_index <= total_games):
         return None
@@ -86,7 +86,7 @@ def _parse_packet(raw: bytes) -> _ParsedPacket | None:
         file_id=file_id,
         game_index=game_index,
         total_games=total_games,
-        chunk=raw[offset:],
+        chunk=raw[header_len:],
     )
 
 
@@ -94,7 +94,7 @@ def _split_pgn_blocks(pgn_text: str) -> list[str]:
     stream = io.StringIO(pgn_text)
     blocks: list[str] = []
     game_number = 0
-    while (game := chess.pgn.read_game(stream)) is not None:
+    while (game := read_game_silent(stream)) is not None:
         game_number += 1
         if game.errors:
             raise CorruptedPGNError(
@@ -104,13 +104,31 @@ def _split_pgn_blocks(pgn_text: str) -> list[str]:
     return blocks
 
 
+def _encode_single_chunk(
+    fid: bytes, game_index: int, total_games: int, chunk: bytes
+) -> str | None:
+    prefix = (
+        PACKET_MAGIC
+        + fid
+        + game_index.to_bytes(_INDEX_BYTES, "big")
+        + total_games.to_bytes(_TOTAL_BYTES, "big")
+    )
+    for attempt in range(_MAX_ATTEMPTS_PER_GAME):
+        packet = prefix + attempt.to_bytes(_ATTEMPT_BYTES, "big") + chunk
+        single_pgn = encode_bytes_single_game(packet)
+        if single_pgn is not None:
+            # Set Round header for readability only; decoder reads game_index from moves.
+            return single_pgn.replace('[Round "1"]', f'[Round "{game_index}"]', 1)
+    return None
+
+
 def encode_to_packet_pgn(
     envelope_bytes: bytes,
     *,
     file_id: bytes | None = None,
     target_chunk_bytes: int = DEFAULT_TARGET_CHUNK_BYTES,
 ) -> tuple[str, list[str], str]:
-    """Split envelope bytes into self-contained single-game CHP1 PGNs."""
+    """Split envelope bytes into self-contained single-game CHP2 PGNs in O(N) time."""
     if file_id is None:
         fid = os.urandom(_FILE_ID_BYTES)
     elif len(file_id) == _FILE_ID_BYTES:
@@ -126,35 +144,26 @@ def encode_to_packet_pgn(
 
         chunks = _split_even(envelope_bytes, total_games)
         game_pgns: list[str] = []
-        overflowed = False
+        failed_chunk = False
 
         for game_index, chunk in enumerate(chunks, start=1):
-            packet = (
-                PACKET_MAGIC
-                + fid
-                + game_index.to_bytes(_INDEX_BYTES, "big")
-                + total_games.to_bytes(_TOTAL_BYTES, "big")
-                + chunk
-            )
-            single_pgn = encode_bytes(packet).strip()
-            if _count_games(single_pgn) != 1:
-                overflowed = True
+            single_pgn = _encode_single_chunk(fid, game_index, total_games, chunk)
+            if single_pgn is None:
+                failed_chunk = True
                 break
-            # Set Round header for readability only; the decoder reads game_index from moves.
-            single_pgn = single_pgn.replace('[Round "1"]', f'[Round "{game_index}"]', 1)
             game_pgns.append(single_pgn)
 
-        if not overflowed:
+        if not failed_chunk:
             return "\n\n".join(game_pgns) + "\n", game_pgns, fid.hex()
 
-        # Rare early checkmate/stalemate: retry with one more smaller chunk.
-        total_games += 1
+        # Fallback only if all 256 per-game attempts overflowed: shrink chunks slightly.
+        total_games = max(total_games + 1, math.ceil(total_games * 1.25))
 
     raise CorruptedPGNError("Could not pack payload into single-game packets.")
 
 
 def decode_packet_pgn(pgn_text: str) -> tuple[bytes, PacketDecodeInfo | None]:
-    """Decode CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
+    """Decode CHP2/CHP1 packet games in any order, or fall back to legacy multi-game PGNs."""
     if not isinstance(pgn_text, str):
         raise TypeError(f"Expected PGN text as str, got {type(pgn_text).__name__}.")
     if not pgn_text.strip():

@@ -33,6 +33,18 @@ class ChessStorageError(ValueError):
     """Base exception for chess-storage encoding and decoding errors."""
 
 
+class _SilentGameBuilder(chess.pgn.GameBuilder):
+    """Collect parse errors in game.errors without logging user PGN headers."""
+
+    def handle_error(self, error: Exception) -> None:
+        self.game.errors.append(error)
+
+
+def read_game_silent(stream: io.TextIOBase) -> chess.pgn.Game | None:
+    """Wrapper around chess.pgn.read_game that never logs game headers."""
+    return chess.pgn.read_game(stream, Visitor=_SilentGameBuilder)
+
+
 class CorruptedPGNError(ChessStorageError):
     """Raised when PGN text is malformed, has illegal moves, or invalid indices."""
 
@@ -170,6 +182,39 @@ def encode_bytes(data: bytes) -> str:
     return "\n\n".join(games) + "\n"
 
 
+def encode_bytes_single_game(data: bytes) -> str | None:
+    """Encode bytes into exactly one game, returning None immediately on overflow."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"Expected bytes-like object, got {type(data).__name__}.")
+
+    raw = bytes(data)
+    if len(raw) > _MAX_PAYLOAD_BYTES:
+        raise ChessStorageError(
+            f"Payload too large: {len(raw)} bytes exceeds {LENGTH_PREFIX_BYTES}-byte length limit."
+        )
+
+    framed = len(raw).to_bytes(LENGTH_PREFIX_BYTES, "big") + raw
+    reader = _BitReader(framed)
+    board = chess.Board()
+    game = _new_game(1)
+    node: chess.pgn.GameNode = game
+
+    while reader.has_more():
+        legal_moves = _sorted_legal_moves(board)
+        bits = _bits_for_move_count(len(legal_moves))
+        index = reader.read_bits(bits)
+        move = legal_moves[index]
+
+        board.push(move)
+        node = node.add_variation(move)
+
+        if board.is_game_over() and reader.has_more():
+            return None
+
+    game.headers["Result"] = board.result() if board.is_game_over() else "*"
+    return str(game)
+
+
 def _validate_pgn_syntax(pgn_text: str) -> None:
     """Catch unparseable tokens that python-chess's forgiving parser skips silently."""
     text = pgn_text.lstrip("\ufeff")
@@ -225,7 +270,7 @@ def decode_pgn(pgn_text: str) -> bytes:
     previous_game_over = True
 
     while True:
-        game = chess.pgn.read_game(stream)
+        game = read_game_silent(stream)
         if game is None:
             break
 

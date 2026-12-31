@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
 from pathlib import Path
 
-import chess.pgn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
@@ -17,11 +17,14 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from chess_storage import ChessStorageError
+from chess_storage.codec import read_game_silent
 from chess_storage.envelope import (
+    MAX_PASSWORD_BYTES,
     DecryptionError,
     PasswordRequiredError,
     inspect_pgn,
     is_previewable_utf8,
+    sanitize_content_type,
     sanitize_filename,
     unwrap_payload,
     wrap_payload_with_info,
@@ -30,15 +33,49 @@ from chess_storage.packets import decode_packet_pgn, encode_to_packet_pgn
 
 logger = logging.getLogger(__name__)
 
-# ~15.5x expansion and ~0.16s/KB in pure Python: 64 KB keeps requests responsive (~10s max).
+# ~15.5x expansion and ~0.16s/KB in pure Python: 64 KB keeps requests responsive.
 MAX_UPLOAD_BYTES = 64 * 1024
 # Headroom above ~1 MB PGN for comments/headers added externally.
 MAX_PGN_BYTES = 2 * 1024 * 1024
+# Reject oversized HTTP request bodies before multipart parsing/spooling starts.
+MAX_HTTP_BODY_BYTES = MAX_PGN_BYTES + 128 * 1024
+MAX_TEXT_PREVIEW_BYTES = 256 * 1024
+
+# Limit concurrent CPU-bound encode/decode tasks so bursts don't starve the server.
+_CPU_SEMAPHORE = asyncio.Semaphore(4)
+
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "img-src 'self' blob:; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "connect-src 'self'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'; "
+        "form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="Chess as Storage", version="1.0.0")
+app = FastAPI(
+    title="Chess as Storage",
+    version="1.0.0",
+    max_body_size=MAX_HTTP_BODY_BYTES,
+)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for header, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
+    return response
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -81,7 +118,7 @@ def _extract_game_replays(
     truncated = False
     game_number = 0
 
-    while (game := chess.pgn.read_game(stream)) is not None:
+    while (game := read_game_silent(stream)) is not None:
         game_number += 1
         if game_number > max_games:
             truncated = True
@@ -179,7 +216,11 @@ async def get_config() -> dict[str, int]:
 async def encode_endpoint(request: Request) -> dict[str, object]:
     # Raise max_part_size check at parse time so huge text fields fail fast with 413.
     try:
-        form = await request.form(max_part_size=MAX_UPLOAD_BYTES + 1)
+        form = await request.form(
+            max_files=2,
+            max_fields=10,
+            max_part_size=MAX_UPLOAD_BYTES + 1,
+        )
     except StarletteHTTPException as exc:
         if "exceeded maximum size" in str(exc.detail).lower():
             raise HTTPException(
@@ -196,6 +237,11 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
         if isinstance(password_field, StarletteUploadFile):
             raise HTTPException(status_code=400, detail="Password must be plain text.")
         password = password_field if password_field else None
+        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
+            )
 
         if mode == "text":
             text_field = form.get("text")
@@ -227,7 +273,9 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
                     ),
                 )
             filename = sanitize_filename(uploaded.filename, default="file.bin")
-            content_type = uploaded.content_type or "application/octet-stream"
+            content_type = sanitize_content_type(
+                uploaded.content_type or "application/octet-stream"
+            )
         else:
             raise HTTPException(
                 status_code=400,
@@ -236,21 +284,22 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
     finally:
         await form.close()
 
-    # PBKDF2 key derivation + encoding are CPU-bound; keep them off the event loop.
-    wrapped = await run_in_threadpool(
-        wrap_payload_with_info,
-        kind=mode,
-        filename=filename,
-        content_type=content_type,
-        data=raw,
-        password=password,
-    )
+    # PBKDF2 key derivation + encoding are CPU-bound; limit concurrency & run off event loop.
+    async with _CPU_SEMAPHORE:
+        wrapped = await run_in_threadpool(
+            wrap_payload_with_info,
+            kind=mode,
+            filename=filename,
+            content_type=content_type,
+            data=raw,
+            password=password,
+        )
 
-    pgn, games, file_id = await run_in_threadpool(
-        encode_to_packet_pgn, wrapped.bytes_data
-    )
-    stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
-    replays, replays_truncated = await run_in_threadpool(_extract_game_replays, pgn)
+        pgn, games, file_id = await run_in_threadpool(
+            encode_to_packet_pgn, wrapped.bytes_data
+        )
+        stats = await run_in_threadpool(inspect_pgn, pgn, original_size=len(raw))
+        replays, replays_truncated = await run_in_threadpool(_extract_game_replays, pgn)
 
     return {
         "pgn": pgn,
@@ -274,7 +323,11 @@ async def encode_endpoint(request: Request) -> dict[str, object]:
 async def decode_endpoint(request: Request) -> dict[str, object]:
     # Starlette defaults max_part_size to 1 MB, which is smaller than MAX_PGN_BYTES (2 MB).
     try:
-        form = await request.form(max_part_size=MAX_PGN_BYTES + 1)
+        form = await request.form(
+            max_files=2,
+            max_fields=10,
+            max_part_size=MAX_PGN_BYTES + 1,
+        )
     except StarletteHTTPException as exc:
         if "exceeded maximum size" in str(exc.detail).lower():
             raise HTTPException(
@@ -290,6 +343,11 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
         if isinstance(password_field, StarletteUploadFile):
             raise HTTPException(status_code=400, detail="Password must be plain text.")
         password = password_field if password_field else None
+        if password and len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Password is too long. Maximum is {MAX_PASSWORD_BYTES} bytes.",
+            )
 
         pgn_file = form.get("pgn_file")
         if isinstance(pgn_file, StarletteUploadFile) and pgn_file.filename:
@@ -329,15 +387,21 @@ async def decode_endpoint(request: Request) -> dict[str, object]:
             detail="Please paste PGN text or upload a .pgn file to decode.",
         )
 
-    decoded_raw, packet_info = await run_in_threadpool(decode_packet_pgn, source_pgn)
-    envelope = await run_in_threadpool(unwrap_payload, decoded_raw, password=password)
-    stats = await run_in_threadpool(
-        inspect_pgn, source_pgn, original_size=len(envelope.data)
-    )
+    async with _CPU_SEMAPHORE:
+        decoded_raw, packet_info = await run_in_threadpool(decode_packet_pgn, source_pgn)
+        envelope = await run_in_threadpool(unwrap_payload, decoded_raw, password=password)
+        stats = await run_in_threadpool(
+            inspect_pgn, source_pgn, original_size=len(envelope.data)
+        )
 
     image_media_type = _detect_previewable_image_type(envelope.data)
     is_image = image_media_type is not None
-    is_text = (not is_image) and is_previewable_utf8(envelope.data)
+    # Skip inline preview for very large decompressed text so JSON responses stay bounded.
+    is_text = (
+        (not is_image)
+        and len(envelope.data) <= MAX_TEXT_PREVIEW_BYTES
+        and is_previewable_utf8(envelope.data)
+    )
     text_preview = envelope.data.decode("utf-8") if is_text else None
 
     return {
