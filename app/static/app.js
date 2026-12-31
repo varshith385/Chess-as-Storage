@@ -51,6 +51,11 @@
     encodePollTimer: null,
     decodeJobId: null,
     decodePollTimer: null,
+    maxTraceBytes: 8,
+    learnTrace: null,
+    learnStepIndex: 0,
+    learnTimer: null,
+    learnLoadedOnce: false,
   };
 
   // Minimal self-contained SVG chess pieces (standard silhouettes, no external assets).
@@ -400,18 +405,38 @@
 
   function switchTab(active) {
     const isEncode = active === "encode";
+    const isDecode = active === "decode";
+    const isLearn = active === "learn";
     const tabsNav = $("main-tabs");
-    if (tabsNav) tabsNav.dataset.active = isEncode ? "encode" : "decode";
+    if (tabsNav) tabsNav.dataset.active = active;
 
     $("tab-encode").classList.toggle("active", isEncode);
     $("tab-encode").setAttribute("aria-selected", String(isEncode));
     $("panel-encode").classList.toggle("hidden", !isEncode);
 
-    $("tab-decode").classList.toggle("active", !isEncode);
-    $("tab-decode").setAttribute("aria-selected", String(!isEncode));
-    $("panel-decode").classList.toggle("hidden", isEncode);
+    $("tab-decode").classList.toggle("active", isDecode);
+    $("tab-decode").setAttribute("aria-selected", String(isDecode));
+    $("panel-decode").classList.toggle("hidden", !isDecode);
 
-    replayClass(isEncode ? $("panel-encode") : $("panel-decode"), isEncode ? "anim-enter-left" : "anim-enter-right");
+    const learnTab = $("tab-learn");
+    const learnPanel = $("panel-learn");
+    if (learnTab && learnPanel) {
+      learnTab.classList.toggle("active", isLearn);
+      learnTab.setAttribute("aria-selected", String(isLearn));
+      learnPanel.classList.toggle("hidden", !isLearn);
+    }
+
+    if (!isLearn) {
+      stopLearnPlayback();
+    } else if (!state.learnLoadedOnce) {
+      state.learnLoadedOnce = true;
+      runLearnTrace();
+    }
+
+    const activePanel = isEncode ? $("panel-encode") : isDecode ? $("panel-decode") : learnPanel;
+    if (activePanel) {
+      replayClass(activePanel, isEncode ? "anim-enter-left" : "anim-enter-right");
+    }
   }
 
   function setEncodeMode(mode) {
@@ -1014,6 +1039,10 @@
       if (typeof cfg.rs_bytes_per_game === "number") {
         state.rsBytesPerGame = cfg.rs_bytes_per_game;
       }
+      if (typeof cfg.max_trace_bytes === "number") {
+        state.maxTraceBytes = cfg.max_trace_bytes;
+        updateLearnByteCount();
+      }
       if (cfg.speed) {
         state.speed = cfg.speed;
       }
@@ -1034,6 +1063,7 @@
   // Event wiring
   $("tab-encode").addEventListener("click", () => switchTab("encode"));
   $("tab-decode").addEventListener("click", () => switchTab("decode"));
+  $("tab-learn")?.addEventListener("click", () => switchTab("learn"));
   $("encode-mode-text").addEventListener("click", () => setEncodeMode("text"));
   $("encode-mode-file").addEventListener("click", () => setEncodeMode("file"));
   $("decode-mode-paste").addEventListener("click", () => setDecodeMode("paste"));
@@ -1689,7 +1719,362 @@
   $("decode-pgn-file").addEventListener("change", estimateDecodeTime);
   $("decode-password").addEventListener("input", estimateDecodeTime);
 
+  // ---------- How It Works Visualizer ----------
+
+  function stopLearnPlayback() {
+    if (state.learnTimer !== null) {
+      clearInterval(state.learnTimer);
+      state.learnTimer = null;
+    }
+    const btn = $("learn-play");
+    if (btn) btn.textContent = "▶ Autoplay";
+  }
+
+  function updateLearnByteCount() {
+    const input = $("learn-text");
+    const label = $("learn-byte-count");
+    if (!input || !label) return;
+    const byteLen = new TextEncoder().encode(input.value).length;
+    label.textContent = `(${byteLen} / ${state.maxTraceBytes} bytes)`;
+  }
+
+  function getLearnSteps() {
+    if (!state.learnTrace) return [];
+    return [...state.learnTrace.encode_steps, ...state.learnTrace.decode_steps];
+  }
+
+  function renderLearnBoard(fen, fromSq, toSq) {
+    const boardEl = $("learn-board");
+    if (!boardEl) return;
+    const pieces = parseBoardPlacement(fen);
+    boardEl.innerHTML = "";
+
+    for (let r = 0; r < 8; r += 1) {
+      const rank = 8 - r;
+      for (let f = 0; f < 8; f += 1) {
+        const file = FILES[f];
+        const sq = `${file}${rank}`;
+        const cell = document.createElement("div");
+        const isLight = (r + f) % 2 === 0;
+        cell.className = `board-square ${isLight ? "light" : "dark"}`;
+        if (sq === fromSq || sq === toSq) {
+          cell.classList.add("highlight");
+        }
+        cell.setAttribute("role", "gridcell");
+
+        if (f === 0) {
+          const rankLabel = document.createElement("span");
+          rankLabel.className = "board-coord board-coord-rank";
+          rankLabel.textContent = String(rank);
+          cell.append(rankLabel);
+        }
+        if (r === 7) {
+          const fileLabel = document.createElement("span");
+          fileLabel.className = "board-coord board-coord-file";
+          fileLabel.textContent = file;
+          cell.append(fileLabel);
+        }
+
+        const piece = pieces[sq];
+        if (piece && PIECE_SVGS[piece]) {
+          cell.insertAdjacentHTML("beforeend", PIECE_SVGS[piece]);
+        }
+        boardEl.append(cell);
+      }
+    }
+  }
+
+  function renderLearnBytes(step) {
+    const trace = state.learnTrace;
+    const grid = $("learn-bytes-grid");
+    if (!trace || !grid) return;
+    grid.innerHTML = "";
+
+    const isDecode = step.phase === "decode";
+    const activeStart = step.bit_start;
+    const activeEnd = step.bit_end;
+
+    for (const byteInfo of trace.bytes) {
+      const chip = document.createElement("div");
+      chip.className = byteInfo.kind === "data" ? "byte-chip is-data" : "byte-chip";
+
+      const head = document.createElement("div");
+      head.className = "byte-chip-head";
+      const lbl = document.createElement("span");
+      lbl.textContent = byteInfo.label;
+      const hx = document.createElement("span");
+      hx.textContent = `0x${byteInfo.hex}`;
+      head.append(lbl, hx);
+
+      const bitsWrap = document.createElement("div");
+      bitsWrap.className = "byte-chip-bits";
+      for (let i = 0; i < 8; i += 1) {
+        const bitPos = byteInfo.bit_start + i;
+        const cell = document.createElement("span");
+        cell.className = "bit-cell";
+        cell.textContent = byteInfo.bits[i];
+        if (bitPos >= activeStart && bitPos < activeEnd) {
+          cell.classList.add(isDecode ? "is-decode-active" : "is-active");
+        } else if (bitPos < activeStart) {
+          cell.classList.add("is-done");
+        } else if (isDecode) {
+          cell.classList.add("is-pending");
+        }
+        bitsWrap.append(cell);
+      }
+
+      chip.append(head, bitsWrap);
+      grid.append(chip);
+    }
+  }
+
+  function renderLearnStep() {
+    const trace = state.learnTrace;
+    const steps = getLearnSteps();
+    if (!trace || steps.length === 0) return;
+
+    const idx = Math.max(0, Math.min(steps.length - 1, state.learnStepIndex));
+    state.learnStepIndex = idx;
+    const step = steps[idx];
+    const isDecode = step.phase === "decode";
+    const encLen = trace.encode_steps.length;
+    const dots = step.turn === "white" ? "." : "...";
+
+    const badge = $("learn-phase-badge");
+    badge.textContent = isDecode ? "Phase 2 · Decoding" : "Phase 1 · Encoding";
+    badge.classList.toggle("is-decode", isDecode);
+
+    const phaseStep = isDecode ? idx - encLen + 1 : idx + 1;
+    const phaseTotal = isDecode ? trace.decode_steps.length : encLen;
+    $("learn-step-counter").textContent =
+      `Step ${idx + 1} of ${steps.length} (move ${phaseStep}/${phaseTotal})`;
+
+    $("learn-back").disabled = idx <= 0;
+    $("learn-next").disabled = idx >= steps.length - 1;
+    const slider = $("learn-slider");
+    slider.max = String(steps.length - 1);
+    slider.value = String(idx);
+
+    $("learn-bytes-subtitle").textContent = isDecode
+      ? `Rebuilding ${trace.length_prefix_bytes}-byte length + ${trace.byte_length} data byte(s) from the moves`
+      : `${trace.length_prefix_bytes}-byte length prefix (${trace.byte_length}) + ${trace.byte_length} UTF-8 byte(s)`;
+
+    renderLearnBytes(step);
+
+    const explainCard = $("learn-explain");
+    explainCard.classList.toggle("is-decode", isDecode);
+    if (!isDecode) {
+      $("learn-action-title").textContent =
+        `Move ${step.move_number}${dots} ${step.san} (${step.uci})`;
+      $("learn-bits-badge").textContent =
+        step.bits_fit === 0 ? "0 bits (forced)" : `bits ${step.chunk_bits} → #${step.chosen_index}`;
+      const padText =
+        step.padding_bits > 0
+          ? ` The last ${step.padding_bits} bit(s) are 0-padding so the final move index is full width — the decoder ignores them using the stored length.`
+          : "";
+      const secText =
+        step.section === "length"
+          ? "reading from the 4-byte length prefix"
+          : step.section === "data"
+            ? "reading from your message bytes"
+            : "crossing from the length prefix into your message";
+      $("learn-explain-text").textContent =
+        step.bits_fit === 0
+          ? `Only 1 legal move is available, so 0 bits fit and ${step.san} is forced.`
+          : `There are ${step.legal_move_count} legal moves sorted by UCI, so floor(log₂(${step.legal_move_count})) = ${step.bits_fit} bits fit (indices 0–${step.usable_count - 1}). ` +
+            `Taking ${step.raw_bits} (${secText}) gives index ${step.chosen_index}, which picks ${step.san}.${padText}`;
+    } else {
+      $("learn-action-title").textContent =
+        `Replay ${step.move_number}${dots} ${step.san} (${step.uci})`;
+      $("learn-bits-badge").textContent =
+        step.bits_fit === 0 ? "0 bits (forced)" : `#${step.chosen_index} → bits ${step.chunk_bits}`;
+      let extra = "";
+      if (step.just_read_length) {
+        extra = ` Length header complete: decoder now knows the message is ${step.expected_length} byte(s).`;
+      }
+      if (step.stopped_after_len) {
+        extra += step.padding_bits > 0
+          ? ` All ${step.expected_length} data byte(s) are recovered — ignoring ${step.padding_bits} padding bit(s) and stopping!`
+          : ` All ${step.expected_length} data byte(s) are recovered — decoding stops here!`;
+      }
+      $("learn-explain-text").textContent =
+        `${step.san} (${step.uci}) is move #${step.chosen_index} out of ${step.legal_move_count} sorted legal moves, ` +
+        `so it restores ${step.bits_fit} bit(s) (${step.chunk_bits || "none"}).${extra}`;
+    }
+
+    const mathStrip = $("learn-math-strip");
+    mathStrip.innerHTML = "";
+    const chips = [
+      `${step.legal_move_count} legal moves`,
+      `floor(log₂(${step.legal_move_count})) = ${step.bits_fit} bits`,
+      `usable: 0–${step.usable_count - 1}`,
+      `chosen: #${step.chosen_index}`,
+    ];
+    if (step.padding_bits > 0) {
+      chips.push(`${step.padding_bits} pad bit(s)`);
+    }
+    for (const label of chips) {
+      const span = document.createElement("span");
+      span.className = "learn-math-chip";
+      span.textContent = label;
+      mathStrip.append(span);
+    }
+
+    $("learn-board-status").textContent = `${step.move_number}${dots} ${step.san}`;
+    renderLearnBoard(step.fen_after, step.from_sq, step.to_sq);
+
+    $("learn-moves-note").textContent =
+      step.usable_count < step.legal_move_count
+        ? `${step.legal_move_count - step.usable_count} extra move(s) unused`
+        : "all moves usable";
+    const movesGrid = $("learn-moves-grid");
+    movesGrid.innerHTML = "";
+    let chosenEl = null;
+    for (const mv of step.legal_moves) {
+      const chip = document.createElement("div");
+      chip.className = "learn-move-chip";
+      if (!mv.usable) chip.classList.add("is-unused");
+      if (mv.chosen) {
+        chip.classList.add(isDecode ? "is-chosen-decode" : "is-chosen");
+        chosenEl = chip;
+      }
+      const num = document.createElement("span");
+      num.className = "learn-move-idx";
+      num.textContent = String(mv.index);
+      const txt = document.createElement("span");
+      txt.textContent = `${mv.uci}`;
+      chip.title = `#${mv.index}: ${mv.san} (${mv.uci})${mv.usable ? "" : " — outside 0.." + (step.usable_count - 1)}`;
+      chip.append(num, txt);
+      movesGrid.append(chip);
+    }
+    if (chosenEl) {
+      chosenEl.scrollIntoView({ block: "nearest" });
+    }
+
+    $("learn-pgn").textContent = trace.pgn;
+    const decodedBox = $("learn-decoded-box");
+    const verifyBadge = $("learn-verify-badge");
+    if (isDecode && step.stopped_after_len) {
+      decodedBox.textContent = `"${trace.decoded_text}" (${trace.byte_length} bytes recovered from ${trace.decode_steps.length} moves)`;
+      verifyBadge.classList.toggle("hidden", !trace.decoded_match);
+    } else if (isDecode) {
+      const lenPart =
+        step.expected_length !== null
+          ? `Length = ${step.expected_length} byte(s)`
+          : `Reading length header (${step.completed_bytes}/4 bytes)`;
+      const hexPart = step.decoded_hex_so_far ? ` · bytes: ${step.decoded_hex_so_far}` : "";
+      decodedBox.textContent = `${lenPart}${hexPart}`;
+      verifyBadge.classList.add("hidden");
+    } else {
+      decodedBox.textContent = "Step forward into Decoding to replay the PGN back into exact bytes.";
+      verifyBadge.classList.add("hidden");
+    }
+  }
+
+  function toggleLearnPlayback() {
+    if (state.learnTimer !== null) {
+      stopLearnPlayback();
+      return;
+    }
+    const steps = getLearnSteps();
+    if (!steps.length) return;
+    if (state.learnStepIndex >= steps.length - 1) {
+      state.learnStepIndex = 0;
+      renderLearnStep();
+    }
+    const delayMs = Number($("learn-speed")?.value) || 1400;
+    $("learn-play").textContent = "⏸ Pause";
+    state.learnTimer = setInterval(() => {
+      const list = getLearnSteps();
+      if (state.learnStepIndex >= list.length - 1) {
+        stopLearnPlayback();
+        return;
+      }
+      state.learnStepIndex += 1;
+      renderLearnStep();
+    }, delayMs);
+  }
+
+  async function runLearnTrace() {
+    stopLearnPlayback();
+    clearError("learn-error");
+    const text = $("learn-text")?.value ?? "";
+    const byteLen = new TextEncoder().encode(text).length;
+    if (byteLen === 0) {
+      showError("learn-error", "Enter a short message (1 to 8 bytes) to step through.");
+      $("learn-stage")?.classList.add("hidden");
+      return;
+    }
+    if (byteLen > state.maxTraceBytes) {
+      showError(
+        "learn-error",
+        `Please use at most ${state.maxTraceBytes} bytes of text (yours is ${byteLen} bytes).`
+      );
+      $("learn-stage")?.classList.add("hidden");
+      return;
+    }
+
+    const btn = $("learn-submit");
+    setBusy(btn, true, "Trace steps", "Tracing…");
+    try {
+      const formData = new FormData();
+      formData.append("text", text);
+      const res = await fetch("/api/how-it-works", { method: "POST", body: formData });
+      const data = await readJsonResponse(res);
+      state.learnTrace = data;
+      state.learnStepIndex = 0;
+      $("learn-stage").classList.remove("hidden");
+      renderLearnStep();
+    } catch (error) {
+      $("learn-stage")?.classList.add("hidden");
+      showError("learn-error", error.message);
+    } finally {
+      setBusy(btn, false, "Trace steps", "Tracing…");
+    }
+  }
+
+  $("learn-text")?.addEventListener("input", updateLearnByteCount);
+  $("learn-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runLearnTrace();
+  });
+  $("learn-back")?.addEventListener("click", () => {
+    stopLearnPlayback();
+    state.learnStepIndex = Math.max(0, state.learnStepIndex - 1);
+    renderLearnStep();
+  });
+  $("learn-next")?.addEventListener("click", () => {
+    stopLearnPlayback();
+    const maxIdx = Math.max(0, getLearnSteps().length - 1);
+    state.learnStepIndex = Math.min(maxIdx, state.learnStepIndex + 1);
+    renderLearnStep();
+  });
+  $("learn-play")?.addEventListener("click", toggleLearnPlayback);
+  $("learn-speed")?.addEventListener("change", () => {
+    if (state.learnTimer !== null) {
+      stopLearnPlayback();
+      toggleLearnPlayback();
+    }
+  });
+  $("learn-slider")?.addEventListener("input", (event) => {
+    stopLearnPlayback();
+    state.learnStepIndex = Number(event.target.value) || 0;
+    renderLearnStep();
+  });
+  $("learn-jump-encode")?.addEventListener("click", () => {
+    stopLearnPlayback();
+    state.learnStepIndex = 0;
+    renderLearnStep();
+  });
+  $("learn-jump-decode")?.addEventListener("click", () => {
+    if (!state.learnTrace) return;
+    stopLearnPlayback();
+    state.learnStepIndex = state.learnTrace.encode_steps.length;
+    renderLearnStep();
+  });
+
   wirePasswordToggles();
   updateEncodeSubmitState();
+  updateLearnByteCount();
   loadConfig();
 })();

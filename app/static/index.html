@@ -59,6 +59,16 @@
         >
           Decode
         </button>
+        <button
+          id="tab-learn"
+          class="tab"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-learn"
+          type="button"
+        >
+          How it works
+        </button>
       </nav>
 
       <!-- ENCODE TAB -->
@@ -378,6 +388,109 @@
 
           <pre id="decode-text-preview" class="code-box hidden" tabindex="0"></pre>
           <div id="decode-binary-note" class="alert alert-info hidden"></div>
+        </div>
+      </section>
+
+      <!-- HOW IT WORKS TAB -->
+      <section id="panel-learn" class="panel hidden" role="tabpanel" aria-labelledby="tab-learn">
+        <div class="alert alert-info learn-banner" role="note">
+          This walkthrough runs the <strong>real raw codec</strong> step by step so every bit is easy to see.
+          Actual files encoded on the <strong>Encode</strong> tab also include metadata headers (filename, type, compression, encryption, checksum, and multi-game IDs) and optional Reed-Solomon recovery games.
+        </div>
+
+        <form id="learn-form" class="learn-form" novalidate>
+          <div class="field-group">
+            <label for="learn-text">Short text to trace <span id="learn-byte-count" class="label-optional">(2 / 8 bytes)</span></label>
+            <div class="learn-input-row">
+              <input
+                id="learn-text"
+                type="text"
+                value="Hi"
+                placeholder="Try Hi, A!, or ♟"
+                autocomplete="off"
+              />
+              <button id="learn-submit" class="btn btn-primary" type="submit">Trace steps</button>
+            </div>
+            <div class="hint">Up to 8 UTF-8 bytes. Symbols and emoji use more than 1 byte each.</div>
+          </div>
+        </form>
+
+        <div id="learn-error" class="alert alert-error hidden" role="alert"></div>
+
+        <div id="learn-stage" class="learn-stage hidden">
+          <div class="learn-phase-bar">
+            <div class="learn-phase-pills">
+              <span id="learn-phase-badge" class="learn-phase-badge">Encoding</span>
+              <span id="learn-step-counter" class="hint">Step 1</span>
+            </div>
+            <div class="learn-quick-jumps">
+              <button id="learn-jump-encode" class="btn btn-ghost btn-small" type="button">Encode start</button>
+              <button id="learn-jump-decode" class="btn btn-ghost btn-small" type="button">Jump to Decode</button>
+            </div>
+          </div>
+
+          <div class="learn-controls">
+            <button id="learn-back" class="btn btn-secondary btn-small" type="button">◀ Back</button>
+            <button id="learn-play" class="btn btn-primary btn-small" type="button">▶ Autoplay</button>
+            <button id="learn-next" class="btn btn-secondary btn-small" type="button">Next ▶</button>
+            <select id="learn-speed" class="viewer-select learn-speed" aria-label="Autoplay pace">
+              <option value="2200">Relaxed (2.2s)</option>
+              <option value="1400" selected>Calm (1.4s)</option>
+              <option value="800">Brisk (0.8s)</option>
+            </select>
+            <input id="learn-slider" class="viewer-slider learn-slider" type="range" min="0" max="0" value="0" aria-label="Step position" />
+          </div>
+
+          <div class="learn-bytes-card">
+            <div class="learn-section-head">
+              <h3>Bytes as bits</h3>
+              <span id="learn-bytes-subtitle" class="hint">4-byte length prefix + your UTF-8 bytes</span>
+            </div>
+            <div id="learn-bytes-grid" class="learn-bytes-grid"></div>
+          </div>
+
+          <div id="learn-explain" class="learn-explain-card" aria-live="polite">
+            <div class="learn-explain-row">
+              <span id="learn-action-title" class="learn-action-title"></span>
+              <span id="learn-bits-badge" class="learn-bits-badge"></span>
+            </div>
+            <p id="learn-explain-text" class="learn-explain-text"></p>
+            <div id="learn-math-strip" class="learn-math-strip"></div>
+          </div>
+
+          <div class="learn-visual-grid">
+            <div class="learn-board-card">
+              <div class="learn-section-head">
+                <h3>Board</h3>
+                <span id="learn-board-status" class="hint">Start position</span>
+              </div>
+              <div id="learn-board" class="chess-board" role="grid" aria-label="How it works chess board"></div>
+            </div>
+
+            <div class="learn-moves-card">
+              <div class="learn-section-head">
+                <h3 id="learn-moves-title">Numbered legal moves (sorted by UCI)</h3>
+                <span id="learn-moves-note" class="hint"></span>
+              </div>
+              <div id="learn-moves-grid" class="learn-moves-grid"></div>
+            </div>
+          </div>
+
+          <div class="learn-output-grid">
+            <div class="learn-mini-card">
+              <h3>PGN produced by codec</h3>
+              <pre id="learn-pgn" class="code-box learn-code-box" tabindex="0"></pre>
+            </div>
+            <div class="learn-mini-card">
+              <div class="learn-section-head">
+                <h3>Decoded back</h3>
+                <span id="learn-verify-badge" class="success-badge hidden">
+                  <span class="success-check" aria-hidden="true">✓</span> Exact match
+                </span>
+              </div>
+              <div id="learn-decoded-box" class="learn-decoded-box"></div>
+            </div>
+          </div>
         </div>
       </section>
     </main>

@@ -39,6 +39,7 @@ from chess_storage.envelope import (
 )
 from chess_storage.packets import decode_packet_pgn, encode_to_packet_pgn
 from chess_storage.recovery import ALLOWED_RECOVERY_LEVELS, DEFAULT_RS_TARGET_CHUNK_BYTES
+from chess_storage.trace import MAX_TRACE_BYTES, trace_codec
 
 logger = logging.getLogger(__name__)
 
@@ -296,8 +297,36 @@ async def get_config() -> dict[str, object]:
         "min_password_length": MIN_PASSWORD_LENGTH,
         "recovery_levels": list(ALLOWED_RECOVERY_LEVELS),
         "rs_bytes_per_game": DEFAULT_RS_TARGET_CHUNK_BYTES,
+        "max_trace_bytes": MAX_TRACE_BYTES,
         "speed": speed,
     }
+
+
+@app.post("/api/how-it-works")
+async def how_it_works_endpoint(request: Request) -> dict[str, object]:
+    try:
+        form = await request.form(max_files=0, max_fields=4, max_part_size=256)
+    except StarletteHTTPException as exc:
+        if "exceeded maximum size" in str(exc.detail).lower():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Please use at most {MAX_TRACE_BYTES} bytes of text.",
+            ) from exc
+        raise
+
+    try:
+        text_field = form.get("text")
+        if isinstance(text_field, StarletteUploadFile):
+            raise HTTPException(status_code=400, detail="Input must be plain text.")
+        text = "" if text_field is None else str(text_field)
+    finally:
+        await form.close()
+
+    try:
+        trace = await run_in_threadpool(trace_codec, text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return trace
 
 
 @app.post("/api/jobs/encode", status_code=202)
